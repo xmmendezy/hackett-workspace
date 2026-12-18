@@ -1,0 +1,34 @@
+{
+  "_doc": "ClickUp machine config for the ticket sync. IDs/classifications only. NO secrets, NO credentials, NO per-user ids. Populated by ticket-sync.sh discover.",
+  "workspace_id": "9015896416",
+  "space_id": "901511370980",
+  "status_map": {
+    "backlog": "to do",
+    "waiting for triage": "to do",
+    "planning": "to do",
+    "investigating": "in progress",
+    "in progress": "in progress",
+    "on hold": "in progress",
+    "testing/qa": "in progress",
+    "testing passed / iop": "in progress",
+    "deployed to dev": "done",
+    "deployed to prod": "done",
+    "cancelled": "done",
+    "resolved": "done",
+    "complete": "done"
+  },
+  "fields": {
+    "sprint_points": {
+      "kind": "native",
+      "id": null,
+      "type": "points",
+      "write": "clickup-cli api PUT /v2/task/<task_id> --body '{\"points\":<n>}'"
+    },
+    "estimated_time": {
+      "kind": "estimate",
+      "id": null,
+      "type": "time_estimate_ms",
+      "write": "clickup-cli task set-estimate --id <task_id> --time <ms>"
+    }
+  }
+}

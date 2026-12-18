@@ -1,0 +1,35 @@
+{
+  "_note": "Projects that CAN be added to this workspace (the first three of an open list). The workspace-add-project skill clones the ones the developer picks into <path>; which ones are present on a machine is recorded in workspace.local.json (git-ignored). 'requires' = tools the project needs. Remote URLs contain a username prefix but NO secret/token.",
+  "repos": [
+    {
+      "name": "web-ui",
+      "path": "web-ui",
+      "remote": "https://thehackettgroup@dev.azure.com/thehackettgroup/AIEXELERATOR%20V2%20-%20CPMXPLR/_git/web-ui",
+      "branch": "dev",
+      "requires": [
+        "node",
+        "pnpm"
+      ]
+    },
+    {
+      "name": "app-api",
+      "path": "app-api",
+      "remote": "https://thehackettgroup@dev.azure.com/thehackettgroup/AIEXELERATOR%20V2%20-%20CPMXPLR/_git/app-api",
+      "branch": "dev",
+      "requires": [
+        "node",
+        "npm"
+      ]
+    },
+    {
+      "name": "aix-ai-api",
+      "path": "aix-ai-api",
+      "remote": "https://thehackettgroup@dev.azure.com/thehackettgroup/AIEXELERATOR%20V2%20-%20CPMXPLR/_git/aix-ai-api",
+      "branch": "dev",
+      "requires": [
+        "python",
+        "uv"
+      ]
+    }
+  ]
+}

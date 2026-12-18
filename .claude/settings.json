@@ -1,0 +1,72 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I \"$CLAUDE_PROJECT_DIR/.agents/scripts/claude-session-start.py\""
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I \"$CLAUDE_PROJECT_DIR/.agents/scripts/heavy-guard.py\""
+          }
+        ]
+      },
+      {
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I \"$CLAUDE_PROJECT_DIR/.agents/scripts/ticket-path-guard.py\""
+          }
+        ]
+      }
+    ]
+  },
+  "permissions": {
+    "deny": [
+      "Bash(npm run build:*)",
+      "Bash(npm run test:*)",
+      "Bash(npm test:*)",
+      "Bash(next build:*)",
+      "Bash(npx next build:*)",
+      "Bash(nest build:*)",
+      "Bash(npx nest build:*)",
+      "Bash(tsc:*)",
+      "Bash(npx tsc:*)",
+      "Bash(jest:*)",
+      "Bash(npx jest:*)",
+      "Bash(vitest:*)",
+      "Bash(npx vitest:*)",
+      "Bash(pytest:*)",
+      "Bash(python -m pytest:*)",
+      "Bash(python -m ruff check:*)",
+      "Bash(docker build:*)",
+      "Bash(npm ci:*)",
+      "Bash(npm install:*)",
+      "Bash(pnpm install:*)",
+      "Bash(corepack pnpm install:*)",
+      "Bash(uv pip install:*)"
+    ],
+    "allow": [
+      "Bash(python3 .agents/scripts/kdb.py:*)",
+      "Bash(python3 .agents/scripts/azure-pr.py:*)",
+      "Bash(python3 .agents/scripts/safe-run.py:*)",
+      "Bash(python3 .agents/scripts/workspace.py:*)",
+      "Bash(python3 .agents/scripts/azure-git-auth.py:*)",
+      "Bash(clickup-cli comment list:*)",
+      "Bash(clickup-cli task get:*)",
+      "Bash(jq:*)"
+    ]
+  },
+  "autoCompactWindow": 200000,
+  "promptCacheTtl": "1h"
+}

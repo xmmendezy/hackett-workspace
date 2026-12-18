@@ -1,0 +1,16 @@
+#!/bin/sh
+# aix — thin launcher (Linux/macOS): all the logic lives in .agents/scripts/aix.py.
+SELF="$0"
+while [ -h "$SELF" ]; do
+  DIR="$(cd "$(dirname "$SELF")" && pwd)"; SELF="$(readlink "$SELF")"
+  case "$SELF" in /*) ;; *) SELF="$DIR/$SELF" ;; esac
+done
+HERE="$(cd "$(dirname "$SELF")" && pwd)"
+for PY in python3 python; do
+  if command -v "$PY" >/dev/null 2>&1 && "$PY" -c 'import sys; sys.exit(sys.version_info < (3, 9))' 2>/dev/null; then
+    exec "$PY" "$HERE/.agents/scripts/aix.py" "$@"
+  fi
+done
+echo "aix: Python 3.9+ was not found. Run 'claude' in this folder and type /workspace-setup (it installs Python)," >&2
+echo "     then open your ticket again with: ./aix <CODE>" >&2
+exit 1

@@ -1,0 +1,6 @@
+{
+  "_note": "Azure DevOps PR automation config. NO SECRETS. The PAT lives ONLY in ~/.config/azure/pat (chmod 600) or the AZURE_DEVOPS_EXT_PAT env var; this file is safe to commit.",
+  "organization": "https://dev.azure.com/thehackettgroup",
+  "project": "AIEXELERATOR V2 - CPMXPLR",
+  "pipelineDefinitionId": 91
+}

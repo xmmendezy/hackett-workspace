@@ -1,0 +1,47 @@
+# AIXelerator workspace repo — versions the agent tooling only.
+# The code projects are independent git repos cloned inside this folder.
+
+# ── Code projects (independent repos) ──────────────────────────────────────────
+/web-ui/
+/app-api/
+/aix-ai-api/
+
+# ── Secrets / local data — never commit ────────────────────────────────────────
+/database/
+*.pem
+
+# ── Tickets and releases: live in the local knowledge DB; only worktrees/assets on disk ──
+/.agents/tickets/
+/.agents/releases/
+
+# ── Local knowledge DB (kdb.py; per machine) ───────────────────────────────────
+/.agents/db/
+
+# ── Per-user IOP state (regenerated from the IOP MCP) ──────────────────────────
+/.agents/iop/env.json
+/.agents/iop/code/
+
+# ── Per-machine state ──────────────────────────────────────────────────────────
+/workspace.local.json
+/workspace.local.json.tmp
+/.agents/sync-status.json
+
+# ── Generated indexes / caches ─────────────────────────────────────────────────
+/.codegraph/
+/.ruff_cache/
+
+# ── Heavy / generated ──────────────────────────────────────────────────────────
+**/node_modules/
+**/.next/
+**/dist/
+**/build/
+**/.venv/
+**/venv/
+**/__pycache__/
+**/*.pyc
+**/coverage/
+
+# ── OS / editor ────────────────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+*.swp
