@@ -2,13 +2,15 @@
 """aix — open a Claude Code session bound to ONE ticket (one session per ticket). Cross-platform (Linux/macOS/Windows).
 
   aix <CODE> [claude options...]     e.g.  aix AIBL-1234
+  aix <CODE> --fake                  create a FAKE ticket (local only, never ClickUp); <CODE> must not be a real ticket
 
 * Always opens at the workspace root (the directory that contains `.agents/`).
 * Exports AIX_TICKET=<CODE> (ticket-session, hooks and skills read it).
 * Names the session after the ticket: resumes the newest one while its context is small (<= 150k tokens,
   AIX_RESUME_MAX_TOKENS), otherwise starts a fresh one (`claude -n <CODE>`): big sessions are what makes it
   expensive. `aix <CODE> --old` forces the resume. Closed/finished tickets simply stop being resumed.
-* If `.agents/tickets/<CODE>/` does not exist, offers to start the /ticket-create skill.
+* The ticket's state comes from the DB (never from folders): unknown -> offers /ticket-create; closed -> offers to
+  recover it (/ticket-create reopens it).
 * NEVER passes --model: that flag overrides a skill's own `model:`.
 
 Entry points: `aix` (sh: Linux/macOS) and `aix.ps1` (Windows) at the workspace root; both just call this file.
@@ -26,7 +28,7 @@ CODE_RE = re.compile(r"^[A-Z][A-Z0-9]{1,9}-[0-9]+$")
 
 
 def usage():
-    print("\n".join(__doc__.splitlines()[2:11]))
+    print("\n".join(__doc__.splitlines()[2:12]))
 
 
 def run_claude(claude, args):
@@ -84,15 +86,35 @@ def main():
     os.chdir(ROOT)
     os.environ["AIX_TICKET"] = code
 
-    if not os.path.isdir(os.path.join(".agents", "tickets", code)):
-        print(f"aix: ticket folder .agents/tickets/{code} does not exist.")
+    fake = "--fake" in rest
+    rest = [a for a in rest if a != "--fake"]
+    kdb = os.path.join(ROOT, ".agents", "scripts", "kdb.py")
+    r = subprocess.run([sys.executable, "-I", kdb, "state", code], capture_output=True, text=True)
+    state = r.stdout.split()
+    if r.returncode != 0 or not state:
+        print(f"aix: could not read the ticket database: {(r.stderr or r.stdout).strip()[:300]}", file=sys.stderr)
+        return 1
+    if fake and state[0] != "none" and "fake" not in state:
+        print(f"aix: {code} is a real ticket: --fake needs a code that is not real.", file=sys.stderr)
+        return 2
+    if fake and state[0] == "none":
+        chk = subprocess.run([sys.executable, "-I", kdb, "fake-check", code], capture_output=True, text=True)
+        if chk.returncode != 0:
+            print("aix: " + (chk.stderr.strip() or chk.stdout.strip()), file=sys.stderr)
+            return 2
+    if state[0] == "none" or state[0] == "closed":
+        if state[0] == "none":
+            what, skill = (f"{code} does not exist yet. Create it as a FAKE ticket (local only)?", f"/ticket-create {code} --fake") \
+                if fake else (f"{code} does not exist yet. Start a session that runs /ticket-create?", f"/ticket-create {code}")
+        else:
+            what, skill = f"{code} is closed (archived). Recover it?", f"/ticket-create {code}"
         try:
-            ans = input(f"Start a session that runs /ticket-create for {code}? [y/N] ")
+            ans = input(f"aix: {what} [y/N] ")
         except (EOFError, KeyboardInterrupt):
             print()
             ans = ""
         if ans.strip().lower().startswith("y"):
-            run_claude(claude, ["-n", code] + rest + [f"/ticket-create {code}"])
+            run_claude(claude, ["-n", code] + rest + [skill])
         return 1
 
     force_old = "--old" in rest

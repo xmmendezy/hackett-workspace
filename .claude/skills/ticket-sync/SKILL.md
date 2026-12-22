@@ -31,6 +31,9 @@ Rules that always apply:
 - Images: only the NEW images that a pull brings are analysed (§6, automatically); old images without a context are
   not needed any more and no context is ever created for them.
 
+> **FAKE ticket guard.** If `python3 .agents/scripts/kdb.py state <CODE>` prints `fake`, STOP: a fake ticket is local-only and
+> ClickUp is never read or written for it (`sync-run` refuses it with exit 5). Tell the user, in their language; do nothing else.
+
 ## 1. Ticket
 
 - Use the ticket printed above; if empty, use `Adopted ticket:` from the session context; if neither, ask which

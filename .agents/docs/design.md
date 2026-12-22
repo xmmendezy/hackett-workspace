@@ -50,6 +50,16 @@ Current decisions behind the skills, scripts and hooks. When a decision changes,
 - `ticket-create` never asks for the code and always takes the content from ClickUp (a failed pull stops the skill).
 - `plan-only` means "no code changes in worktrees"; DB bookkeeping (`kdb.py ensure`) is allowed.
 
+- General knowledge: records `KN-<first 8 hex of the sha256 of the text>` (type `knowledge`, dedup by content) holding
+  `source.md` (raw, with kind/date/origin header) and `digest.md` (English, written by the agent; lists EVERY ticket code
+  mentioned). Same tables and FTS index as tickets, never listed as tickets, no ClickUp. `kdb.py mentions <CODE>` greps the
+  digests (a HINT only: the agent finds a ticket's context by reading `knowledge-index` + digests and judging by meaning, per the
+  `--ticket` procedure of `knowledge-view`, not by a script; sections that name the code or share the ticket's title/summary words (no embeddings;
+  the semantic matching is done by the agent at digest time against `kdb.py catalog`, with a confidence per link, and a
+  verified late link is stored with `knowledge-link`). Digest format is topic-based (`### topic` + `Ticket:` lines). "Mine" = IOP `whoami` + the `transcript_alias` note.
+  Export/import carry them with `--include-knowledge|--knowledge-only|--no-raw` (merge by revision chain, type must match).
+  Decision: no vector DB now (FTS + trigram is enough at this size, no embedding provider is allowed beyond Claude);
+  chunking for embeddings is deferred.
 - Releases: the documents of a release (`ticket.md`, `comment.md`, `pr/<repo>.md`) live in the DB as the record
   `REL-<YYYYMMDD>` (closed when created). `.agents/releases/<date>/code/<repo>/` holds only the release worktrees and is
   git-ignored.
@@ -77,6 +87,6 @@ Current decisions behind the skills, scripts and hooks. When a decision changes,
 - Credentials are only checked, never created or printed: ClickUp login (`clickup-cli setup`, in the user's terminal) and the
   Azure PAT (`~/.config/azure/pat`, mode 600). Git uses a host-scoped credential helper that reads the PAT file.
 - DB safety: WAL + `synchronous=FULL`, one writer at a time, append-only revisions, integrity check at session start,
-  daily backups (14 kept; refused when the DB is damaged) plus one before each adoption. The DB lives on a local disk.
+  daily backups (14 kept; refused when the DB is damaged) plus one before each create/close/reopen/import. Backups live in `.agents/backups/` (git-ignored, inside the workspace so nothing is left behind elsewhere). The DB lives on a local disk.
 - Cost: keep conversations short; `autoCompactWindow: 200000`, `promptCacheTtl: "1h"`; `aix` starts a fresh session when
   the previous one holds more than 150k tokens. Claude only: no fallback to another provider.

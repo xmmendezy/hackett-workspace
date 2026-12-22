@@ -10,11 +10,11 @@ disable-model-invocation: true
 Arguments: $ARGUMENTS
 
 The ticket content of every adopted ticket lives in ONE local SQLite database (`.agents/db/knowledge.db`) with
-a full revision history, a daily backup (kept in `~/.local/share/aix-kdb-backups/`, the 14 latest) and a
+a full revision history, a daily backup (kept in `.agents/backups/`, the 14 latest) and a
 backup before each ticket adoption. Reply in the user's language; never ask the user to type commands.
 
 1. Run `python3 .agents/scripts/kdb.py doctor` (full integrity check, search-index check, revision consistency) and
-   `ls -lt ~/.local/share/aix-kdb-backups | head -6` (the backups).
+   `ls -lt .agents/backups | head -6` (the backups).
    If `$ARGUMENTS` contains `backup`: run `python3 .agents/scripts/kdb.py backup` first and report its result.
 2. **`DOCTOR: ok`** → tell the user it is healthy: number of stored documents, date and size of the latest backup, and
    any WARNING (for example attachment files missing on disk; their text is still in the DB). Stop.

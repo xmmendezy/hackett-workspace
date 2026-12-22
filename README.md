@@ -47,7 +47,7 @@ checkouts keep only `dev` / `production`.
 | Path | What |
 |---|---|
 | `CLAUDE.md` | Entry point: non-negotiables, tickets, workspace, models. Read first. |
-| `.claude/skills/` | The skills (workflows the user types as `/name`). |
+| `.claude/skills/` | The skills (workflows the user types as `/name`), including `/knowledge-add` and `/knowledge-view` (calls, PDFs and notes as searchable general knowledge). |
 | `.claude/agents/` | Sub-agents: `explorer`, `reviewer`, `implementer`. |
 | `.claude/settings.json` | Hooks (heavy-command guard, ticket path guard, session start) and permissions. |
 | `.agents/rules/` | Always-on standards: style, lint, quality, execution limits, git branches, IOP deployment, RTK. |
@@ -57,6 +57,8 @@ checkouts keep only `dev` / `production`.
 | `.agents/tests/` | Tests of the plumbing and the skill fidelity-audit brief. |
 | `.agents/tickets/` | Local ticket assets (images…). **Git-ignored.** Ticket text lives in the knowledge DB. |
 | `.agents/db/` | The local SQLite knowledge DB (tickets, documents with revisions). **Git-ignored.** |
+| `.agents/backups/` | Automatic backups of the knowledge DB (14 kept). **Git-ignored.** |
+| `.agents/transfer/` | ZIPs made by `/db-export` (tickets and general knowledge). **Git-ignored.** |
 | `.agents/iop/env.json` | Per-user IOP environment state. **Git-ignored**; `/deploy-iop` regenerates it from the IOP MCP. |
 | `workspace.json` | Tracked list of the projects that CAN be added (name, path, remote, branch, requirements). |
 | `workspace.local.json` | Git-ignored per-machine memory: added projects, doctor result, discoveries. |

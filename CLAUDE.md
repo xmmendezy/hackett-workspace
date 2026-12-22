@@ -74,6 +74,16 @@ with a revision history: read with `kdb.py get <CODE> <name> [--rev N]`, list wi
 - Browsing: `/ticket-view`, `/ticket-comments`, `/ticket-plans`, `/ticket-commits`, `/ticket-docs`, `/ticket-prs`,
   `/ticket-reviews`, `/ticket-attachments` (`--list`, `--last`, `--all`, `--count`, `<#|date|name>`); `/ticket-search` looks
   across ALL tickets — use it BEFORE rewriting code another ticket touched. `/db-health` checks the DB.
+- **Closed tickets**: `./aix <CODE>` / `/ticket-create` on a closed ticket offers to RECOVER it (`kdb.py reopen`), never to create it.
+  The DB alone decides whether a ticket exists/is open/closed; folders hold only worktrees and asset files.
+- **Fake tickets** (`./aix <CODE> --fake`): local-only tickets for work with no ClickUp task. The code must not be a real
+  ticket (DB or ClickUp: `kdb.py fake-check`). The DB flag makes `sync-run` refuse (exit 5); NEVER read or write ClickUp for
+  them (no sync, comments, statuses, points/estimate), even if asked. `kdb.py state <CODE>` prints `fake`. They are not
+  exported by `/db-export` unless `--include-fake`.
+- **General knowledge**: `/knowledge-add` stores calls (Teams .vtt/.docx/pasted), PDFs, documents and notes as `KN-<hash>` records (type
+  `knowledge`: `source.md` raw + `digest.md` English, EVERY mentioned ticket kept); `/knowledge-view` browses; `kdb.py mentions <CODE>`
+  feeds `ticket-create`, `plan-analyze` and `ticket-view`. Never listed as tickets; never written to ClickUp or a ticket document.
+- **Transfer**: `/db-export [CODE …] [--include-knowledge|--knowledge-only] [--no-raw]` (no codes = all tickets) writes a ZIP to the git-ignored `.agents/transfer/`; `/db-import` MERGES it.
 - Safety: never copy or edit the DB file by hand and never put it on a network/synced folder; if a session warns about the
   DB, do not write and offer `/db-health`.
 
@@ -87,11 +97,15 @@ present projects ("All" first); with a single present project there is no form. 
 
 ## 5. Skills
 
+**Overview document**: `workspace-overview.docx` (workspace root, tracked, English) explains the whole workspace to the team.
+It is generated from `.agents/docs/workspace-overview.md`: when you add or change a skill, script, rule, hook or flow, update that source
+(matching section and the counts in its §1) and rebuild with `python3 .agents/scripts/build-overview-docx.py` (needs `python-docx`) in the same change.
+
 Skill names are namespaced by area: `ticket-*` (read: `view|comments|plans|commits|docs|prs|reviews|attachments|search`;
 lifecycle: `create|add-project|prepare|sync|scan|close`; writing: `write-comment|write-docs|analyze-image`),
 `plan-analyze|run|review`, `check`, `check-full`, `git-commit|sync-from-dev|sync-repos|cleanup`,
 `deploy-iop|deploy-iop-status|deploy-iop-sync-from-dev|deploy-dev|deploy-prod`, `workspace-setup|add-project|doctor`,
-`db-health`, `usage-report`. Conventions: models by **full ID only**; `disable-model-invocation: true` for skills with side
+`knowledge-add|view`, `db-health`, `db-export`, `db-import`, `usage-report`. Conventions: models by **full ID only**; `disable-model-invocation: true` for skills with side
 effects; resolve the ticket with `` !`python3 .agents/scripts/ticket-session.py get` `` style injection. Template:
 `.agents/templates/claude-skill.md`; fidelity review of a changed skill: `.agents/tests/fidelity-audit.md`.
 

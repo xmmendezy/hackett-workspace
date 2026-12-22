@@ -1,30 +1,42 @@
 #!/usr/bin/env python3
 """kdb.py — the AIX workspace knowledge DB (SQLite + FTS5, standard library only).
 
-Two roles, in `.agents/db/knowledge.db` (git-ignored, local to this machine):
-
-1. READ-ONLY INDEX of ticket markdown files (open + closed) and release notes, for tickets
-   not yet adopted into the DB (`search`, `show`, `list` refresh it automatically).
-2. THE ONLY STORE of every ADOPTED ticket (`ensure` / `adopt`): its documents (with a revision history),
-   attachments (images, office files: NOT copied, they stay in the ticket folder; the DB keeps path/size/sha256 and
-   the text of their existing `.context.md`, and never creates new context files) and ClickUp sync state. After adoption the
-   ticket's markdown files are never read or written again (they stay on disk, frozen, until the user
-   deletes them). Content is written as markdown TEXT, stored as records, not as files.
+The ONLY store of every ticket, in `.agents/db/knowledge.db` (git-ignored, local to this machine): its documents (with a
+revision history), attachments (images, office files: NOT in the DB, they stay in `.agents/tickets/<CODE>/assets/`; the DB
+keeps path/size/sha256 and the text of their `.context.md`) and the ClickUp sync state. Folders on disk hold only the code
+worktrees and the attachment files. A FAKE ticket (`create --fake`) is a local-only ticket that never touches ClickUp.
 
 This is plumbing for the skills and hooks; the user never types these commands.
 
-  ensure <CODE>                      adopt the ticket if it is not in the DB yet (idempotent; verified)
+  state <CODE>                       `none` | `open` | `closed`, plus `fake` for a fake ticket (read-only, no side effects)
+  create <CODE> [--fake] [--type ticket|release] [--file F]   create a ticket (ticket.md from F or a skeleton) in the DB
+  fake-check <CODE>                  exit 0 when CODE may be a fake ticket; 3 when it is (or could be) a real one
+  ensure <CODE>                      succeed when the ticket is in the DB (exit 2 otherwise)
   get <CODE> <name> [--rev N]        print a document (raw text), e.g. plan.md, comments/2026-12-15.md
   put <CODE> <name> (--file F | --stdin) [--note T]   create/update a document (new revision if changed)
   ls <CODE> [--kind K]               documents of a ticket;  history <CODE> <name>   revisions of one
   export <CODE> --to DIR             write the ticket back as plain files (staging / safety copy)
-  sync-run <CODE> <ticket-sync args> run ticket-sync.py on a temporary copy and store the result in the DB
+  sync-run <CODE> <ticket-sync args> run ticket-sync.py on a temporary copy and store the result in the DB (never for fakes)
   close <CODE>                       archive: move the folder to tickets/closed/ and update the DB paths
+  reopen <CODE>                      the inverse of close: recover a closed ticket (folder back to tickets/, DB paths updated)
+  export-zip [CODE ...] [--location open|closed] [--include-fake] [--include-knowledge | --knowledge-only] [--no-raw] [--to FILE]   ZIP of the chosen tickets (none given = all):
+                                     documents WITH their revisions, sync state and the attachment files (default folder:
+                                     .agents/transfer/, git-ignored); fake tickets only with --include-fake
+  knowledge-add --title T --kind call|pdf|document|note [--date D] [--origin O] (--file F | --stdin)
+                                     store a source (a call transcript, a PDF, a note ...) as general knowledge, code KN-<hash>;
+                                     the agent then writes its digest.md with `put`. Same text twice = the same record.
+  extract-text FILE                  plain text of a .vtt / .docx / .pdf / .txt / .md file (what knowledge-add reads)
+  catalog [--location open|closed|all]   every real ticket of this DB (code | location | status | title + what it does), to match call topics to tickets by meaning
+  knowledge-index [--since DAYS] [--limit N]   one compact entry per stored source (summary, topics, tickets named): the agent scans it and decides what to read
+  mentions <TICKET-CODE>             a HINT only: sections that name the code or share words with the ticket; relevance is judged by the agent reading the sources
+  knowledge-link KN-code CODE --evidence TEXT   keep a verified link (appended to the digest as a new revision)
+  delete CODE --yes                   permanently remove a ticket record (backup first)
+  import-zip FILE [--ticket CODE ...] [--dry-run] [--list] [--inventory]   MERGE a ZIP into the DB (never replaces; see cmd_import_zip)
   rev <CODE> <name>                  current revision number (0 = none); `put --base-rev N` refuses a stale write
   doctor [--quick] [--rebuild-index] integrity + consistency check;  restore [--from FILE]  back to the latest backup
-  backup [--max-age-hours H]         compressed copy of DB + attachments to ~/.local/share/aix-kdb-backups/
+  backup [--max-age-hours H]         compressed copy of DB + attachments to .agents/backups/ (git-ignored)
   browse <noun> [--list|--last|--all|--count|<#|date|name>] [--ticket C]   noun = ticket|comments|plans|commits|docs|prs|reviews|attachments
-  index [--full] | search <q> ... | show <suffix|id> | list | stats    (index / search, see below)
+  search <q> ... | show <suffix|id> | list | stats
 
 search modes: default = all words (AND, stemmed, ranked by BM25, title weighs more); --any = OR;
 --sub = substring (file names, identifiers, SHAs; case-insensitive, >= 3 chars per term);
@@ -45,6 +57,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import zipfile
 from collections import Counter
 from pathlib import Path
 
@@ -54,18 +67,24 @@ RELEASES = ROOT / ".agents" / "releases"
 DB_DIR = Path(os.environ.get("AIX_KDB_DIR") or ROOT / ".agents" / "db")
 DB_PATH = Path(os.environ.get("AIX_KDB") or DB_DIR / "knowledge.db")
 ASSETS = Path(os.environ.get("AIX_KDB_ASSETS") or DB_DIR / "assets")
-BACKUP_DIR = Path(os.environ.get("AIX_KDB_BACKUPS") or Path.home() / ".local" / "share" / "aix-kdb-backups")
+BACKUP_DIR = Path(os.environ.get("AIX_KDB_BACKUPS") or ROOT / ".agents" / "backups")  # git-ignored
 BACKUP_KEEP = 14
+TRANSFER_DIR = Path(os.environ.get("AIX_KDB_TRANSFER") or ROOT / ".agents" / "transfer")  # git-ignored
+ZIP_FORMAT = "aix-ticket-transfer"
+MAX_ZIP_FILE = 200 * 1024 * 1024
 SCHEMA_VERSION = "2"
 MAX_BYTES = 2 * 1024 * 1024
 PRUNE = {"code", "node_modules", ".git", "__pycache__"}
 SKIP_FILES = {".session", "sync.json", "MIGRATED_TO_DB.txt"}
 MARKER = "MIGRATED_TO_DB.txt"
 CODE_RE = re.compile(r"^[A-Z][A-Z0-9]{1,9}-[0-9]+$")
+KN_RE = re.compile(r"^KN-[0-9a-f]{8}$")  # general-knowledge records (type 'knowledge'): the code is a hash of the source text
+KN_KINDS = ("call", "pdf", "document", "note")
+MAX_SOURCE_CHARS = 5_000_000
 DATE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})")
 
 TOP_FILES = {"ticket.md": "ticket", "plan.md": "plan", "commits.md": "commits", "docs.md": "docs",
-             "summary.local.md": "summary-local"}
+             "summary.local.md": "summary-local", "source.md": "source", "digest.md": "digest"}
 TOP_DIRS = {"plans": "plan", "comments": "comment", "commits": "commit", "pr": "pr", "reviews": "review"}
 
 SECRET_RES = [
@@ -140,6 +159,8 @@ def connect():
     if "type" not in tcols:  # additive: 'ticket' | 'release'; the release records created before it are backfilled once
         conn.execute("ALTER TABLE tickets ADD COLUMN type TEXT NOT NULL DEFAULT 'ticket'")
         conn.execute("UPDATE tickets SET type='release' WHERE code LIKE 'REL-%'")
+    if "fake" not in tcols:  # additive: 1 = a local-only ticket that never touches ClickUp
+        conn.execute("ALTER TABLE tickets ADD COLUMN fake INTEGER NOT NULL DEFAULT 0")
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(docs)")}
     if "name" not in cols:  # v1 -> v2 (additive only: the DB may now hold the only copy of a ticket)
         conn.execute("ALTER TABLE docs ADD COLUMN name TEXT")
@@ -217,29 +238,6 @@ def walk_md(base):
     yield from walk_files(base, True)
 
 
-def discover():
-    """Yield (abs_path, rel_path, ticket, location, kind) for every indexable markdown file."""
-    if TICKETS.is_dir():
-        for entry in sorted(TICKETS.iterdir()):
-            if not entry.is_dir():
-                continue
-            groups = []
-            if entry.name == "closed":
-                groups = [(c, "closed") for c in sorted(entry.iterdir()) if c.is_dir()]
-            elif not entry.name.startswith("."):
-                groups = [(entry, "open")]
-            for tdir, loc in groups:
-                if tdir.name.startswith("."):
-                    continue
-                # any folder name counts as a ticket (AIBL-123, DEV-001, FIX-AIBL-177-PROD, integration-538-...)
-                for f in walk_md(tdir):
-                    inner = f.relative_to(tdir).as_posix()
-                    yield f, f.relative_to(ROOT).as_posix(), tdir.name, loc, classify(inner)
-    if RELEASES.is_dir():
-        for f in walk_md(RELEASES):
-            yield f, f.relative_to(ROOT).as_posix(), None, None, "release"
-
-
 def doc_title(body, path):
     for line in body.splitlines():
         s = line.strip()
@@ -263,116 +261,12 @@ def parse_ticket_fields(body):
             "link": field("Ticket link"), "title": re.sub(r"[*\\_`]+", "", summary)[:140]}
 
 
-# ------------------------------------------------------------------ index of legacy (non-migrated) files
-
-def legacy_changed(conn):
-    """Cheap, lock-free stat() pass: is there anything for refresh() to do?"""
-    migrated = {r["code"] for r in conn.execute("SELECT code FROM tickets WHERE migrated_at IS NOT NULL")}
-    existing = {r["rel_path"]: (r["size"], r["mtime"]) for r in conn.execute(
-        "SELECT rel_path, size, mtime FROM docs WHERE source='legacy-md'")}
-    seen = set()
-    for fpath, rel, ticket, _loc, _kind in discover():
-        if ticket in migrated:
-            continue
-        seen.add(rel)
-        st = fpath.stat()
-        ex = existing.get(rel)
-        if not ex or ex[0] != st.st_size or abs(ex[1] - st.st_mtime) >= 1e-6:
-            return True
-    return bool(set(existing) - seen)
-
-
-def refresh(conn, full=False):
-    if not full and not legacy_changed(conn):
-        return Counter(unchanged=conn.execute("SELECT COUNT(*) c FROM docs WHERE source='legacy-md'").fetchone()["c"])
-    now = now_iso()
-    stats = Counter()
-    seen, tickets = set(), {}
-    with tx(conn):  # BEGIN IMMEDIATE: concurrent refreshes queue instead of both inserting the same rows
-        migrated = {r["code"] for r in conn.execute("SELECT code FROM tickets WHERE migrated_at IS NOT NULL")}
-        existing = {r["rel_path"]: r for r in conn.execute(
-            "SELECT id, rel_path, size, mtime, sha256 FROM docs WHERE source='legacy-md'")}
-        for fpath, rel, ticket, loc, kind in discover():
-            if ticket in migrated:  # the DB is the store for this ticket: its old files are ignored
-                continue
-            seen.add(rel)
-            if ticket:
-                tickets[ticket] = loc
-            st = fpath.stat()
-            ex = existing.get(rel)
-            if ex and not full and ex["size"] == st.st_size and abs(ex["mtime"] - st.st_mtime) < 1e-6:
-                stats["unchanged"] += 1
-                continue
-            if st.st_size > MAX_BYTES:
-                stats["skipped_large"] += 1
-                continue
-            raw = fpath.read_bytes()
-            sha = sha_bytes(raw)
-            if ex and ex["sha256"] == sha and not full:
-                conn.execute("UPDATE docs SET mtime=?, size=? WHERE id=?", (st.st_mtime, st.st_size, ex["id"]))
-                stats["unchanged"] += 1
-                continue
-            body, masked = scrub(raw.decode("utf-8", errors="replace"))
-            stats["masked_secrets"] += masked
-            m = DATE_RE.match(fpath.name)
-            if kind == "release":
-                m = DATE_RE.match(fpath.relative_to(RELEASES).parts[0])
-            row = (ticket, kind, rel, inner_name(rel), m.group(1) if m else None, doc_title(body, rel), body,
-                   st.st_size, st.st_mtime, sha, now)
-            if ex:
-                conn.execute("UPDATE docs SET ticket=?, kind=?, rel_path=?, name=?, doc_date=?, title=?, body=?, "
-                             "size=?, mtime=?, sha256=?, indexed_at=? WHERE id=?", row + (ex["id"],))
-                stats["updated"] += 1
-            else:
-                conn.execute("INSERT INTO docs(ticket, kind, rel_path, name, doc_date, title, body, size, mtime, "
-                             "sha256, indexed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)", row)
-                stats["new"] += 1
-        for rel in set(existing) - seen:
-            conn.execute("DELETE FROM docs WHERE id=?", (existing[rel]["id"],))
-            stats["removed"] += 1
-
-        for code, loc in tickets.items():
-            r = conn.execute("SELECT body FROM docs WHERE ticket=? AND kind='ticket' ORDER BY id LIMIT 1", (code,)).fetchone()
-            f = parse_ticket_fields(r["body"]) if r else {}
-            conn.execute(
-                "INSERT INTO tickets(code, location, title, status, points, estimate, link) VALUES (?,?,?,?,?,?,?) "
-                "ON CONFLICT(code) DO UPDATE SET location=excluded.location, title=excluded.title, "
-                "status=excluded.status, points=excluded.points, estimate=excluded.estimate, link=excluded.link",
-                (code, loc, f.get("title"), f.get("status"), f.get("points"), f.get("estimate"), f.get("link")))
-        keep = list(tickets)
-        if keep:
-            conn.execute("DELETE FROM tickets WHERE migrated_at IS NULL AND code NOT IN (%s)" % ",".join("?" * len(keep)), keep)
-        else:
-            conn.execute("DELETE FROM tickets WHERE migrated_at IS NULL")
-        refresh_counts(conn)
-        conn.execute("INSERT INTO meta(key, value) VALUES ('last_index', ?) "
-                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (now,))
-        if stats["masked_secrets"]:
-            conn.execute("INSERT INTO meta(key, value) VALUES ('masked_secrets_last_run', ?) "
-                         "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(stats["masked_secrets"]),))
-    return stats
-
-
 def refresh_counts(conn):
     conn.execute("UPDATE tickets SET doc_count=(SELECT COUNT(*) FROM docs d WHERE d.ticket=tickets.code), "
                  "last_doc_mtime=(SELECT MAX(mtime) FROM docs d WHERE d.ticket=tickets.code)")
 
 
 # ------------------------------------------------------------------ ticket store (adopt / get / put / ...)
-
-def find_ticket_dir(code):
-    for base, loc in ((TICKETS, "open"), (TICKETS / "closed", "closed")):
-        d = base / code
-        if d.is_dir():
-            return d, loc
-    low = code.lower()  # tolerate case differences in folder names
-    for base, loc in ((TICKETS, "open"), (TICKETS / "closed", "closed")):
-        if base.is_dir():
-            for d in base.iterdir():
-                if d.is_dir() and d.name.lower() == low and d.name != "closed":
-                    return d, loc
-    return None, None
-
 
 def ticket_row(conn, code):
     return conn.execute("SELECT * FROM tickets WHERE code = ? COLLATE NOCASE", (code,)).fetchone()
@@ -403,89 +297,18 @@ def insert_db_doc(conn, ticket, name, location, raw_bytes, now, author, note):
 
 
 def adopt(conn, code):
-    """Import a ticket's markdown + attachments + sync state into the DB and verify it byte by byte."""
+    """The DB is the only store: a ticket either is in it or it has to be created (`create`)."""
     row = ticket_row(conn, code)
     if row and row["migrated_at"]:
         n = conn.execute("SELECT COUNT(*) c FROM docs WHERE ticket=?", (row["code"],)).fetchone()["c"]
         a = conn.execute("SELECT COUNT(*) c FROM attachments WHERE ticket=?", (row["code"],)).fetchone()["c"]
         return "READY", row["code"], n, a
-    tdir, loc = find_ticket_dir(code)
-    if not tdir:
-        sys.stderr.write(f"kdb: no ticket folder for '{code}' under .agents/tickets/ (or closed/).\n")
-        sys.exit(2)
-    code = tdir.name
-    try:
-        maybe_backup(conn, force=True)  # the DB is about to become the only copy of this ticket
-    except RuntimeError as exc:
-        sys.stderr.write(f"kdb: adoption of {code} NOT started: {exc}\n")
-        sys.exit(7)
-    md_files = list(walk_md(tdir))
-    other = [p for p in walk_files(tdir, md_only=False) if not p.name.endswith(".md") and p.name not in SKIP_FILES]
-    now = now_iso()
-    try:
-        with tx(conn):
-            again = ticket_row(conn, code)
-            if again and again["migrated_at"]:  # another session adopted it while we were preparing
-                n = conn.execute("SELECT COUNT(*) c FROM docs WHERE ticket=?", (again["code"],)).fetchone()["c"]
-                a_ = conn.execute("SELECT COUNT(*) c FROM attachments WHERE ticket=?", (again["code"],)).fetchone()["c"]
-                return "READY", again["code"], n, a_
-            conn.execute("DELETE FROM docs WHERE ticket=? AND source='legacy-md'", (code,))
-            conn.execute("DELETE FROM attachments WHERE ticket=?", (code,))
-            conn.execute("INSERT INTO tickets(code, location) VALUES (?, ?) ON CONFLICT(code) DO UPDATE SET location=excluded.location",
-                         (code, loc))
-            ticket_raw = None
-            for f in md_files:
-                name = f.relative_to(tdir).as_posix()
-                raw = f.read_bytes()
-                insert_db_doc(conn, code, name, loc, raw, now, "adopt", "imported from legacy markdown")
-                if name == "ticket.md":
-                    ticket_raw = raw.decode("utf-8")
-            for f in other:  # binaries stay where they are; the DB keeps a reference (path, size, sha256)
-                name = f.relative_to(tdir).as_posix()
-                conn.execute("INSERT INTO attachments(ticket, name, store_path, sha256, size, added_at) VALUES (?,?,?,?,?,?)",
-                             (code, name, f.relative_to(ROOT).as_posix(), sha_file(f), f.stat().st_size, now))
-            sj = tdir / "sync.json"
-            if sj.is_file():
-                conn.execute("INSERT INTO sync_state(ticket, state, updated_at) VALUES (?,?,?) "
-                             "ON CONFLICT(ticket) DO UPDATE SET state=excluded.state, updated_at=excluded.updated_at",
-                             (code, sj.read_text(encoding="utf-8"), now))
-            # --- verification: everything in the DB must equal the file it came from, byte for byte
-            for f in md_files:
-                name = f.relative_to(tdir).as_posix()
-                r = conn.execute("SELECT r.body FROM revisions r JOIN docs d ON d.id=r.doc_id "
-                                 "WHERE d.ticket=? AND d.name=? AND r.rev=1", (code, name)).fetchone()
-                if not r or r["body"].encode("utf-8") != f.read_bytes():
-                    raise RuntimeError(f"verification failed for {name}")
-            for f in other:
-                name = f.relative_to(tdir).as_posix()
-                r = conn.execute("SELECT store_path, sha256 FROM attachments WHERE ticket=? AND name=?", (code, name)).fetchone()
-                if not r or not att_path(r["store_path"]).is_file() or sha_file(att_path(r["store_path"])) != r["sha256"]:
-                    raise RuntimeError(f"verification failed for attachment {name}")
-            fields = parse_ticket_fields(ticket_raw) if ticket_raw else {}
-            conn.execute("UPDATE tickets SET title=?, status=?, points=?, estimate=?, link=?, migrated_at=? WHERE code=?",
-                         (fields.get("title"), fields.get("status"), fields.get("points"), fields.get("estimate"),
-                          fields.get("link"), now, code))
-            refresh_counts(conn)
-    except Exception as exc:
-        sys.stderr.write(f"kdb: adoption of {code} ABORTED, nothing was changed in the DB: {exc}\n")
-        sys.exit(5)
-    try:
-        if os.environ.get("AIX_KDB_NO_MARKER"):  # tests only
-            raise OSError
-        (tdir / MARKER).write_text(
-            f"This ticket was migrated to the Claude knowledge DB on {now}.\n"
-            "The markdown files in this folder are FROZEN and no longer used or updated.\n"
-            f"Work on it from Claude Code (`aix {code}`); do not edit these files.\n", encoding="utf-8")
-    except OSError:
-        pass
-    return "ADOPTED", code, len(md_files), len(other)
+    sys.stderr.write(f"kdb: ticket '{code}' is not in the DB (create it with /ticket-create).\n")
+    sys.exit(2)
 
 
 def cmd_ensure(conn, a):
     status, code, n, att = adopt(conn, a.code)
-    if getattr(a, "type", None):
-        with tx(conn):
-            conn.execute("UPDATE tickets SET type=? WHERE code=?", (a.type, code))
     print(f"{status} {code} (documents={n}, attachments={att}, store=db)")
 
 
@@ -647,9 +470,7 @@ def ingest_dir(conn, code, tdir, note):
         ex = conn.execute("SELECT sha256 FROM attachments WHERE ticket=? AND name=?", (row["code"], name)).fetchone()
         if ex and ex["sha256"] == sha:
             continue
-        real, _loc = find_ticket_dir(row["code"])
-        if real is None:
-            real = TICKETS / ("closed/" if row["location"] == "closed" else "") / row["code"]
+        real = TICKETS / ("closed" if row["location"] == "closed" else "") / row["code"]
         dest = real / name  # binaries live in the ticket folder, never inside the DB
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(raw)
@@ -675,6 +496,9 @@ def cmd_sync_run(conn, a):
     """Run ticket-sync.py against a TEMPORARY copy of the ticket, then store the result in the DB."""
     row = need_migrated(conn, a.code)
     code = row["code"]
+    if row["fake"]:
+        sys.stderr.write(f"kdb: {code} is a FAKE ticket (local only): ClickUp is never read or written for it.\n")
+        sys.exit(5)
     script = ROOT / ".agents" / "scripts" / "ticket-sync.py"
     stage = Path(tempfile.mkdtemp(prefix="aix-sync-"))
     try:
@@ -701,6 +525,34 @@ def cmd_sync_run(conn, a):
         sys.exit(r.returncode)
     finally:
         shutil.rmtree(stage, ignore_errors=True)
+
+
+def cmd_delete(conn, a):
+    """Permanently remove a ticket record (documents, revisions, attachments, sync state). Backup first; --yes is required."""
+    row = need_migrated(conn, a.code)
+    code = row["code"]
+    folder = TICKETS / ("closed" if row["location"] == "closed" else "") / code
+    if (folder / "code").is_dir():
+        sys.exit(f"kdb: {code} still has code worktrees ({folder / 'code'}); close it first (/ticket-close)")
+    n = conn.execute("SELECT COUNT(*) c FROM docs WHERE ticket=?", (code,)).fetchone()["c"]
+    if not a.yes:
+        sys.exit(f"kdb: this would permanently delete {code} ({n} documents, with all revisions and attachments); re-run with --yes")
+    try:
+        maybe_backup(conn, force=True)
+    except RuntimeError as exc:
+        sys.exit(f"kdb: delete NOT started: {exc}")
+    atts = conn.execute("SELECT store_path FROM attachments WHERE ticket=?", (code,)).fetchall()
+    with tx(conn):
+        conn.execute("DELETE FROM revisions WHERE doc_id IN (SELECT id FROM docs WHERE ticket=?)", (code,))
+        conn.execute("DELETE FROM docs WHERE ticket=?", (code,))
+        conn.execute("DELETE FROM attachments WHERE ticket=?", (code,))
+        conn.execute("DELETE FROM sync_state WHERE ticket=?", (code,))
+        conn.execute("DELETE FROM tickets WHERE code=?", (code,))
+    for at in atts:
+        att_path(at["store_path"]).unlink(missing_ok=True)
+    if folder.is_dir() and not any(f for f in folder.rglob("*") if f.is_file() and f.name not in SKIP_FILES):
+        shutil.rmtree(folder, ignore_errors=True)  # only legacy markers / empty dirs were left
+    print(f"DELETED {code} ({n} documents). A backup was taken first (.agents/backups/).")
 
 
 def cmd_close(conn, a):
@@ -730,6 +582,743 @@ def cmd_close(conn, a):
         shutil.move(str(dst), str(src))  # roll the folder back: DB and disk stay consistent
         sys.exit(f"kdb: close of {code} ABORTED, folder restored: {exc}")
     print(f"CLOSED {code} (folder now at {new}, DB paths updated)")
+
+
+def cmd_reopen(conn, a):
+    """Recover a closed ticket: the inverse of `close` (folder back to tickets/, DB paths in step, one unit)."""
+    row = need_migrated(conn, a.code)
+    code = row["code"]
+    if row["location"] != "closed":
+        sys.exit(f"kdb: {code} is not closed")
+    src, dst = TICKETS / "closed" / code, TICKETS / code
+    if dst.exists():
+        sys.exit(f"kdb: {dst} already exists; refusing to overwrite")
+    maybe_backup(conn, force=True)
+    moved = src.is_dir()
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if moved:
+        shutil.move(str(src), str(dst))
+    else:
+        dst.mkdir()  # e.g. a ticket that came from an import: the record had no folder here
+    old, new = f".agents/tickets/closed/{code}/", f".agents/tickets/{code}/"
+    try:
+        with tx(conn):
+            conn.execute("UPDATE tickets SET location='open' WHERE code=?", (code,))
+            conn.execute("UPDATE docs SET rel_path = ? || substr(rel_path, ?) WHERE ticket=? AND rel_path LIKE ?",
+                         (new, len(old) + 1, code, old + "%"))
+            conn.execute("UPDATE attachments SET store_path = ? || substr(store_path, ?) WHERE ticket=? AND store_path LIKE ?",
+                         (new, len(old) + 1, code, old + "%"))
+            if moved:
+                for at in conn.execute("SELECT name, store_path FROM attachments WHERE ticket=?", (code,)).fetchall():
+                    if not att_path(at["store_path"]).is_file():
+                        raise RuntimeError(f"attachment {at['name']} not found after the move")
+    except Exception as exc:
+        if moved:
+            shutil.move(str(dst), str(src))
+        else:
+            shutil.rmtree(dst, ignore_errors=True)
+        sys.exit(f"kdb: reopen of {code} ABORTED, folder restored: {exc}")
+    print(f"REOPENED {code} (folder now at {new}, DB paths updated)")
+
+
+# ------------------------------------------------------------------ create / state / fake-check
+
+def cmd_state(conn, a):
+    row = ticket_row(conn, a.code)
+    print("none" if not row or not row["migrated_at"] else row["location"] + (" fake" if row["fake"] else ""))
+
+
+def clickup_has(code):
+    """True/False when ClickUp answers for the task `code`; None when it cannot be asked."""
+    exe = shutil.which("clickup-cli")
+    if not exe:
+        return None
+    try:
+        r = subprocess.run([exe, "task", "get", code, "--custom-task-id", "--output", "json"], capture_output=True,
+                           text=True, timeout=45)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return True if r.returncode == 0 and r.stdout.lstrip().startswith("[") else False
+
+
+def fake_code_problem(conn, code):
+    """None when `code` may name a fake ticket; otherwise why not. A fake ticket must never share a code with a real one,
+    neither in the DB nor in ClickUp (even a ticket we have not created locally yet)."""
+    if not CODE_RE.match(code):
+        return f"'{code}' is not a ticket code (expected e.g. DEV-002)"
+    row = ticket_row(conn, code)
+    if row:
+        return None if row["fake"] else f"{code} is a real ticket in the DB"
+    if clickup_has(code):
+        return f"{code} is a real ClickUp ticket"
+    # ClickUp answers an unknown id with the same auth-looking error as a real auth failure: prove that the CLI works
+    # by reading a ticket we know is real, otherwise "not found" cannot be told from "could not ask".
+    for r in conn.execute("SELECT code FROM tickets WHERE type='ticket' AND fake=0 ORDER BY migrated_at DESC LIMIT 3"):
+        if clickup_has(r["code"]):
+            return None
+    return "ClickUp cannot be reached or is not authorized (run clickup-cli setup), so it cannot be verified that this is not a real ticket"
+
+
+def cmd_fake_check(conn, a):
+    why = fake_code_problem(conn, a.code.upper())
+    if why:
+        sys.stderr.write(f"kdb: {why}. A fake ticket needs a code that is not real.\n")
+        sys.exit(3)
+    print(f"OK {a.code.upper()} may be a fake ticket")
+
+
+def cmd_create(conn, a):
+    code = a.code.upper()
+    if not CODE_RE.match(code):
+        sys.exit(f"kdb: '{a.code}' is not a ticket code")
+    if ticket_row(conn, code):
+        sys.stderr.write(f"kdb: {code} already exists.\n")
+        sys.exit(3)
+    typ = a.type or "ticket"
+    if a.fake:
+        if typ != "ticket":
+            sys.exit("kdb: only tickets can be fake")
+        why = fake_code_problem(conn, code)
+        if why:
+            sys.stderr.write(f"kdb: {why}. A fake ticket needs a code that is not real.\n")
+            sys.exit(3)
+    if a.file:
+        text = Path(a.file).read_bytes().decode("utf-8")
+    elif typ == "release":
+        d = code.split("-", 1)[1]
+        day = f"{d[:4]}-{d[4:6]}-{d[6:8]}" if len(d) == 8 else d
+        text = (f"# Release {day}\n\n## Fields\n\n- **Code:** {code}\n- **Status:** release\n\n## Summary\n\n"
+                f"Release dev → production {day}\n\n## Work log\n")
+    else:
+        text = (f"# Ticket: {code}\n\n## Fields\n\n- **Code:** {code}\n- **Status:** `to do`\n"
+                f"- **Ticket link:** " + ("N/A (fake, local-only — never sync)" if a.fake else f"https://app.clickup.com/t/9015896416/{code}") +
+                "\n\n## Summary\n\n\n## Work log\n")
+    maybe_backup(conn, force=True)
+    now = now_iso()
+    f = parse_ticket_fields(text)
+    with tx(conn):
+        conn.execute("INSERT INTO tickets(code, location, title, status, points, estimate, link, type, fake, migrated_at) "
+                     "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                     (code, "open", f.get("title"), f.get("status"), f.get("points"), f.get("estimate"), f.get("link"),
+                      typ, 1 if a.fake else 0, now))
+        insert_db_doc(conn, code, "ticket.md", "open", text.encode("utf-8"), now, "create", "created" + (" (fake)" if a.fake else ""))
+        refresh_counts(conn)
+    (TICKETS / code).mkdir(parents=True, exist_ok=True)  # holds the worktrees and the attachment files
+    print(f"CREATED {code}{' (fake)' if a.fake else ''}")
+
+
+# ------------------------------------------------------------------ general knowledge (sources + digests)
+
+def _vtt_text(raw):
+    """WebVTT (a Teams transcript) -> `[HH:MM:SS] Speaker: text` lines."""
+    out, t0, speaker, buf = [], None, None, []
+
+    def flush():
+        if t0 is not None and buf:
+            out.append(f"[{t0}] " + (f"{speaker}: " if speaker else "") + " ".join(buf))
+    for ln in raw.splitlines():
+        ln = ln.strip()
+        m = re.match(r"^(?:(\d+):)?(\d{2}):(\d{2})[.,]\d{3}\s*-->", ln)
+        if m:
+            flush()
+            t0, speaker, buf = f"{int(m.group(1) or 0):02d}:{m.group(2)}:{m.group(3)}", None, []
+            continue
+        if not ln or ln.upper().startswith(("WEBVTT", "NOTE")) or (t0 is None):
+            continue
+        v = re.match(r"^<v\s+([^>]+)>(.*?)(?:</v>)?$", ln)
+        if v:
+            speaker, ln = v.group(1).strip(), v.group(2)
+        ln = re.sub(r"<[^>]+>", "", ln).strip()
+        if ln:
+            buf.append(ln)
+    flush()
+    return "\n".join(out)
+
+
+def extract_text(path):
+    """Plain text of a source file. Raises ValueError with a message the caller shows as it is."""
+    import html
+    p = Path(path)
+    if not p.is_file():
+        raise ValueError(f"{path} is not a file")
+    ext = p.suffix.lower()
+    if ext == ".pdf":
+        exe = shutil.which("pdftotext")
+        if not exe:
+            raise ValueError("no PDF text extractor on this machine (pdftotext / poppler-utils). Read the PDF pages with the "
+                             "Read tool instead and pass the text with --stdin")
+        r = subprocess.run([exe, "-layout", str(p), "-"], capture_output=True, text=True, timeout=120)
+        if r.returncode != 0:
+            raise ValueError(f"pdftotext failed: {r.stderr.strip()[:200]}")
+        return r.stdout
+    if ext == ".docx":
+        try:
+            with zipfile.ZipFile(p) as z:
+                xml = z.read("word/document.xml").decode("utf-8")
+        except (KeyError, zipfile.BadZipFile) as exc:
+            raise ValueError(f"{p.name} is not a readable .docx ({exc})")
+        paras = []
+        for para in xml.split("</w:p>"):
+            para = re.sub(r"<w:tab\s*/>", "\t", para)
+            para = re.sub(r"<w:br\s*/>", "\n", para)
+            txt = "".join(re.findall(r"<w:t[^>]*>([^<]*)</w:t>|(\t|\n)", para) and
+                          [a or b for a, b in re.findall(r"<w:t[^>]*>([^<]*)</w:t>|(\t|\n)", para)])
+            if txt.strip():
+                paras.append(html.unescape(txt))
+        return "\n".join(paras)
+    try:
+        raw = p.read_bytes().decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise ValueError(f"{p.name} is not UTF-8 text, .docx or .pdf")
+    return _vtt_text(raw) if ext == ".vtt" else raw
+
+
+def cmd_extract_text(conn, a):
+    try:
+        sys.stdout.write(extract_text(a.file).rstrip("\n") + "\n")
+    except ValueError as exc:
+        sys.exit(f"kdb: {exc}")
+
+
+def cmd_knowledge_add(conn, a):
+    if bool(a.file) == bool(a.stdin):
+        sys.exit("kdb: give the source with exactly one of --file or --stdin")
+    try:
+        text = extract_text(a.file) if a.file else sys.stdin.buffer.read().decode("utf-8")
+    except (ValueError, UnicodeDecodeError) as exc:
+        sys.exit(f"kdb: {exc}")
+    text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        sys.exit("kdb: the source is empty")
+    if len(text) > MAX_SOURCE_CHARS:
+        sys.exit(f"kdb: the source has {len(text)} characters (limit {MAX_SOURCE_CHARS}); split it")
+    date = a.date or time.strftime("%Y-%m-%d")
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", date):
+        sys.exit("kdb: --date must be YYYY-MM-DD")
+    code = "KN-" + sha_bytes(text.encode("utf-8"))[:8]
+    if ticket_row(conn, code):
+        sys.stderr.write(f"kdb: this exact source is already stored as {code}.\n")
+        print(f"EXISTS {code}")
+        sys.exit(3)
+    body = (f"# {a.title}\n\n- **Kind:** {a.kind}\n- **Date:** {date}\n- **Origin:** {a.origin or 'N/A'}\n\n"
+            f"## Source text\n\n{text}\n")
+    maybe_backup(conn, force=True)
+    now = now_iso()
+    with tx(conn):
+        conn.execute("INSERT INTO tickets(code, location, title, status, link, type, fake, migrated_at) VALUES (?,?,?,?,?,'knowledge',0,?)",
+                     (code, "open", f"{date} · {a.title}", a.kind, a.origin, now))
+        insert_db_doc(conn, code, "source.md", "open", body.encode("utf-8"), now, "knowledge-add", f"{a.kind} source added")
+        refresh_counts(conn)
+    print(f"ADDED {code} ({a.kind}, {date}, {len(text)} characters). Next: write its digest with `put {code} digest.md`.")
+
+
+STOP = set("""about above after again against also because been before being below between both could does doing down during each
+either else every from further have having here hers into itself just like made make many might more most much must myself
+need never none only other ought over same should since some such than that their theirs them then there these they this
+those through under until upon very want well were what when where which while will with within without would your
+ticket tickets change changes current behavior expected result results issue issues need needs should must user users
+add added adding update updated updating fix fixed support using used use uses new existing instead already""".split())
+
+
+def _stem(w):
+    w = w.lower()
+    for suf in ("ing", "ed", "es", "s"):
+        if w.endswith(suf) and len(w) - len(suf) >= 4:
+            return w[: -len(suf)]
+    return w
+
+
+def _words(text):
+    return [_stem(w) for w in re.findall(r"[A-Za-z][A-Za-z\-]{3,}", text) if w.lower() not in STOP]
+
+
+def ticket_summary(body, n):
+    m = re.search(r"^## Summary\s*\n(.*?)(?=^## |\Z)", body or "", re.S | re.M)
+    txt = m.group(1) if m else ""
+    txt = re.sub(r"!\[[^\]]*\]\([^)]*\)|\\\[[^\]]*\]|[*_`>#]|\s+", lambda x: " " if x.group(0).isspace() or x.group(0) in "*_`>#" else "", txt)
+    txt = re.sub(r"\s+", " ", txt).strip()
+    return re.sub(r"^(Background|Context|Description|Goal|Overview)\s+", "", txt)[:n]
+
+
+def ticket_title(row, doc):
+    """The real title is the first line of ticket.md (`# Ticket: <title>`); the `tickets.title` column can hold a later heading."""
+    m = re.match(r"#\s*Ticket:\s*(.+)", (doc["body"] if doc else "").lstrip())
+    t = (m.group(1).strip() if m else (row["title"] or "")).strip()
+    if not t or t.upper() == row["code"].upper() or t in ("Background", "Context"):  # no real title: use what the ticket says
+        t = ticket_summary(doc["body"] if doc else "", 100) or row["code"]
+    return t
+
+
+def cmd_catalog(conn, a):
+    """Every real ticket in this DB, one block each: what it does, so a call topic can be matched to it by meaning."""
+    q = "SELECT * FROM tickets WHERE type='ticket' AND fake=0 AND migrated_at IS NOT NULL"
+    if a.location != "all":
+        q += " AND location=?"
+    rows = conn.execute(q + " ORDER BY location DESC, code", (() if a.location == "all" else (a.location,))).fetchall()
+    for r in rows:
+        d = doc_row(conn, r["code"], "ticket.md")
+        n = 400 if r["location"] == "open" else 160
+        print(f"{r['code']} | {r['location']} | {r['status'] or '?'} | {ticket_title(r, d)}")
+        sm = ticket_summary(d["body"] if d else "", n)
+        if sm:
+            print(f"    {sm}")
+    print(f"-- {len(rows)} ticket(s). Tickets in this DB are the user's own (open = being worked, closed = done by them).")
+
+
+def _sections(text):
+    """Split a digest into (heading, body lines) blocks at every markdown heading."""
+    out, head, buf = [], "", []
+    for ln in text.splitlines():
+        if ln.startswith("#"):
+            if buf:
+                out.append((head, buf))
+            head, buf = ln.lstrip("# ").strip(), []
+        else:
+            buf.append(ln)
+    if buf:
+        out.append((head, buf))
+    return out
+
+
+def cmd_mentions(conn, a):
+    code = a.code.upper()
+    if not CODE_RE.match(code):
+        sys.exit(f"kdb: '{a.code}' is not a ticket code")
+    pat = re.compile(r"(?<![A-Za-z0-9])" + re.escape(code) + r"(?![0-9])", re.I)
+    trow = ticket_row(conn, code)
+    tdoc = doc_row(conn, code, "ticket.md") if trow else None
+    title = ticket_title(trow, tdoc) if trow else ""
+    summ = ticket_summary(tdoc["body"] if tdoc else "", 1800)
+    tw = set(_words(title))
+    freq = Counter(_words(summ))
+    sw = {w for w, _ in freq.most_common(14)} - tw
+    explicit, fuzzy, nodigest = [], [], 0
+    for t in conn.execute("SELECT code, title, status FROM tickets WHERE type='knowledge' ORDER BY title DESC").fetchall():
+        dg = doc_row(conn, t["code"], "digest.md")
+        if not dg:
+            nodigest += 1
+            continue
+        for head, lines in _sections(dg["body"]):
+            body = "\n".join(lines)
+            hit = [ln.strip() for ln in lines if pat.search(ln)]
+            if hit or pat.search(head):
+                explicit.append((t, head, hit or [head]))
+                continue
+            if not trow:
+                continue
+            ws = set(_words(head + " " + body))
+            tm, sm = sorted(tw & ws), sorted(sw & ws)
+            score = 2 * len(tm) + len(sm)
+            if tm and score >= 4 or len(tm) >= 2 or len(sm) >= 4:
+                fuzzy.append((score, t, head, tm + sm, [ln.strip() for ln in lines if ln.strip()][:2]))
+    for t, head, hit in explicit:
+        print(f"{t['code']}  {t['title']}")
+        for h in hit[:4]:
+            print(f"  [{head}] {h}")
+    if fuzzy:
+        fuzzy.sort(key=lambda x: -x[0])
+        print(f"-- possible (matched by what the ticket is about, NOT by code — verify before relying on them):")
+        for score, t, head, terms, ln in fuzzy[:6]:
+            print(f"{t['code']}  {t['title']}\n  [{head}] words: {', '.join(terms)}" + (f"\n  {ln[0][:160]}" if ln else ""))
+    if not explicit and not fuzzy:
+        print(f"no stored knowledge mentions {code}")
+    else:
+        print(f"-- {len(explicit)} linked section(s), {min(len(fuzzy), 6)} possible. Confirm a possible one with "
+              f"`kdb.py knowledge-link <KN-code> {code} --evidence \"...\"` so it stays linked.")
+    if nodigest:
+        print(f"-- {nodigest} source(s) have no digest yet (not searched).")
+
+
+def cmd_knowledge_index(conn, a):
+    """Compact overview of the stored sources so the AGENT can decide which ones to read (it judges relevance, not this script)."""
+    rows = conn.execute("SELECT code, title, status, link FROM tickets WHERE type='knowledge' ORDER BY title DESC").fetchall()
+    if a.since is not None:
+        cut = time.strftime("%Y-%m-%d", time.localtime(time.time() - a.since * 86400))
+        rows = [r for r in rows if (r["title"] or "")[:10] >= cut]
+    total = len(rows)
+    for r in rows[: a.limit]:
+        dg = doc_row(conn, r["code"], "digest.md")
+        print(f"{r['code']} | {r['status']} | {r['title']}" + (f" | {r['link']}" if r["link"] else ""))
+        if not dg:
+            print("    (no digest yet)")
+            continue
+        secs = _sections(dg["body"])
+        summ = next((" ".join(x.strip() for x in ls if x.strip()) for h, ls in secs if h.lower() == "summary"), "")
+        topics = [h for h, _ in secs if h and h.lower() not in ("summary", "topics", "decisions", "action items", "people and roles",
+                                                               "open questions", "ticket links added later")][1:]
+        codes = sorted(set(re.findall(r"(?<![A-Za-z0-9])[A-Z][A-Z0-9]{1,9}-[0-9]+(?![0-9])", dg["body"])))
+        if summ:
+            print(f"    {summ[:300]}")
+        if topics:
+            print("    topics: " + "; ".join(t[:60] for t in topics[:14]))
+        if codes:
+            print("    tickets: " + ", ".join(codes[:15]))
+    print(f"-- {min(total, a.limit)} of {total} source(s). Read one: kdb.py get <KN-code> digest.md (or source.md for the raw text)." )
+
+
+def cmd_knowledge_link(conn, a):
+    kn, code = a.kn, a.code.upper()
+    r = ticket_row(conn, kn)
+    if not r or r["type"] != "knowledge":
+        sys.exit(f"kdb: {kn} is not a general-knowledge record")
+    if not CODE_RE.match(code):
+        sys.exit(f"kdb: '{a.code}' is not a ticket code")
+    dg = doc_row(conn, r["code"], "digest.md")
+    if not dg:
+        sys.exit(f"kdb: {kn} has no digest.md yet")
+    text = dg["body"].rstrip("\n")
+    line = f"- {code} — {a.evidence.strip()} (linked {time.strftime('%Y-%m-%d')})"
+    if line.split(" (linked")[0] in text:
+        print(f"unchanged {kn}: already linked to {code}")
+        return
+    head = "## Ticket links added later"
+    text = (text + "\n" + line if head in text else text + f"\n\n{head}\n\n{line}") + "\n"
+    maybe_backup(conn, force=True)
+    with tx(conn):
+        res, rev = put_doc(conn, r["code"], "digest.md", text, "knowledge-link", f"linked to {code}")
+    print(f"{res} {kn}/digest.md rev {rev}: linked to {code}")
+
+
+# ------------------------------------------------------------------ transfer ZIP (export-zip / import-zip)
+
+class _DryRun(Exception):
+    pass
+
+
+def safe_rel(name):
+    """A relative, forward-slash path with no `..` (names come from a ZIP we did not write: never trust them)."""
+    return bool(name) and "\\" not in name and not name.startswith("/") and not re.match(r"^[A-Za-z]:", name) \
+        and ".." not in Path(name).parts
+
+
+def cmd_export_zip(conn, a):
+    """Pack tickets for another developer / machine: documents with ALL revisions, sync state and attachment files."""
+    if a.knowledge_only and a.codes:
+        sys.exit("kdb: --knowledge-only takes no codes (name a knowledge record by its KN- code without the flag)")
+    rows = []
+    if a.codes:
+        rows = [need_migrated(conn, c) for c in a.codes]
+        fakes = [r["code"] for r in rows if r["fake"]]
+        if fakes and not a.include_fake:
+            sys.exit(f"kdb: {', '.join(fakes)} is a fake ticket (local only); add --include-fake to export it")
+    elif not a.knowledge_only:  # no codes = every ticket
+        q = "SELECT * FROM tickets WHERE type='ticket' AND migrated_at IS NOT NULL"
+        if not a.include_fake:
+            q += " AND fake=0"
+        if a.location:
+            q += " AND location=?"
+        rows = conn.execute(q + " ORDER BY code", ((a.location,) if a.location else ())).fetchall()
+    if a.include_knowledge or a.knowledge_only:
+        have = {r["code"] for r in rows}
+        rows += [r for r in conn.execute("SELECT * FROM tickets WHERE type='knowledge' AND migrated_at IS NOT NULL ORDER BY code")
+                 if r["code"] not in have]
+    if not rows:
+        sys.exit("kdb: nothing to export")
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    out = Path(a.to) if a.to else TRANSFER_DIR / (f"aix-{rows[0]['code']}-{stamp}.zip" if len(rows) == 1 else
+                                          f"aix-knowledge-{stamp}.zip" if all(r["type"] == "knowledge" for r in rows) else f"aix-tickets-{stamp}.zip")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if not a.to:
+        os.chmod(out.parent, 0o700)
+    manifest = {"format": ZIP_FORMAT, "version": 1, "created_at": now_iso(), "tickets": []}
+    missing = []
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        for row in rows:
+            code = row["code"]
+            docs = []
+            for d in conn.execute("SELECT id, name FROM docs WHERE ticket=? ORDER BY name", (code,)).fetchall():
+                revs = [dict(r) for r in conn.execute(
+                    "SELECT rev, body, created_at, author, note FROM revisions WHERE doc_id=? ORDER BY rev", (d["id"],))]
+                if a.no_raw and row["type"] == "knowledge" and d["name"] == "source.md":
+                    continue  # digest only: the raw text (what people said) stays on this machine
+                docs.append({"name": d["name"], "revisions": revs})
+            atts = []
+            for at in conn.execute("SELECT name, store_path, sha256, size FROM attachments WHERE ticket=? ORDER BY name", (code,)).fetchall():
+                src = att_path(at["store_path"])
+                if not src.is_file():
+                    missing.append(f"{code}/{at['name']}")
+                    continue
+                z.write(src, f"tickets/{code}/files/{at['name']}")
+                atts.append({"name": at["name"], "sha256": at["sha256"] or sha_file(src), "size": at["size"]})
+            ss = conn.execute("SELECT state FROM sync_state WHERE ticket=?", (code,)).fetchone()
+            meta = {k: row[k] for k in ("code", "location", "title", "status", "points", "estimate", "link", "type", "fake")}
+            z.writestr(f"tickets/{code}/ticket.json", json.dumps(
+                {"ticket": meta, "docs": docs, "attachments": atts, "sync_state": ss["state"] if ss else None},
+                ensure_ascii=False))
+            manifest["tickets"].append({"code": code, "type": row["type"], "location": row["location"], "title": row["title"],
+                                        "documents": len(docs), "attachments": len(atts)})
+        z.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=1))
+    os.chmod(out, 0o600)
+    print(f"EXPORTED {len(rows)} record(s) -> {out} ({out.stat().st_size / 1e6:.1f} MB)")
+    for t in manifest["tickets"]:
+        print(f"  {t['code']:<11} {t['type']:<9} {t['location']:<6} docs={t['documents']} attachments={t['attachments']}")
+    if missing:
+        print("WARNING: attachment files missing on disk (not in the ZIP): " + ", ".join(missing))
+
+
+def _revision_rows(conn, doc_id):
+    return conn.execute("SELECT rev, sha256 FROM revisions WHERE doc_id=? ORDER BY rev", (doc_id,)).fetchall()
+
+
+def _add_revisions(conn, d, revs, name):
+    """Append incoming revisions (keeping their author/date/note) after the document's last one and make the last current."""
+    rev = d["rev"]
+    for r in revs:
+        rev += 1
+        raw = r["body"].encode("utf-8")
+        conn.execute("INSERT INTO revisions(doc_id, rev, body, sha256, created_at, author, note) VALUES (?,?,?,?,?,?,?)",
+                     (d["id"], rev, r["body"], sha_bytes(raw), r.get("created_at") or now_iso(), r.get("author"), r.get("note")))
+    last = revs[-1]["body"]
+    raw = last.encode("utf-8")
+    conn.execute("UPDATE docs SET body=?, title=?, size=?, mtime=?, sha256=?, rev=?, indexed_at=? WHERE id=?",
+                 (scrub(last)[0], doc_title(last, name), len(raw), time.time(), sha_bytes(raw), rev, now_iso(), d["id"]))
+    return rev
+
+
+COMMIT_LINE = re.compile(r"^- ([0-9a-f]{7,40})\b")
+
+
+def merge_commit_index(local, incoming):
+    """UNION of two `commits.md` bodies (`### <repo>` sections of `- <sha> — <subject>` lines): which commits belong to
+    the ticket is knowledge, so a diverged index must never lose one side's commits. Local order is kept; commits only the
+    incoming side has are added at the end of their repo section (same short/long SHA = same commit). Returns the merged
+    text and how many commits were added."""
+    def parse(text):
+        secs, cur = [["", []]], 0
+        for ln in text.splitlines():
+            if ln.startswith("### "):
+                secs.append([ln, []])
+            else:
+                secs[-1][1].append(ln)
+        return secs
+    merged, added = parse(local), 0
+    for head, lines in parse(incoming):
+        sec = next((m for m in merged if m[0] == head), None)
+        have = [COMMIT_LINE.match(x).group(1) for x in (sec[1] if sec else []) if COMMIT_LINE.match(x)]
+        new = []
+        for ln in lines:
+            m = COMMIT_LINE.match(ln)
+            if m and not any(h.startswith(m.group(1)) or m.group(1).startswith(h) for h in have):
+                new.append(ln)
+                have.append(m.group(1))
+        if not new:
+            continue
+        if sec is None:
+            sec = [head, []]
+            merged.append(sec)
+        body = [x for x in sec[1] if x.strip() != "- No commits"]
+        while body and not body[-1].strip():
+            body.pop()
+        sec[1] = body + new + [""]
+        added += len(new)
+    out = []
+    for head, lines in merged:
+        out += ([head] if head else []) + lines
+    return "\n".join(out).rstrip("\n") + "\n", added
+
+
+def merge_ticket(conn, zf, data, dry):
+    meta = data["ticket"]
+    code = meta["code"]
+    typ = meta.get("type", "ticket")
+    if not ((typ == "ticket" and CODE_RE.match(code)) or (typ == "knowledge" and KN_RE.match(code))):
+        return [f"SKIPPED {code!r}: not a ticket or knowledge code"]
+    out = []
+    now = now_iso()
+    names = set(zf.namelist())
+    try:
+        with tx(conn):
+            row = ticket_row(conn, code)
+            if not row:
+                loc = meta.get("location") if meta.get("location") in ("open", "closed") else "closed"
+                conn.execute("INSERT INTO tickets(code, location, title, status, points, estimate, link, type, fake, migrated_at) "
+                             "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                             (code, loc, meta.get("title"), meta.get("status"), meta.get("points"), meta.get("estimate"),
+                              meta.get("link"), typ, 1 if meta.get("fake") else 0, now))
+                row = ticket_row(conn, code)
+                out.append(f"NEW {'knowledge' if typ == 'knowledge' else 'ticket'} {code} ({loc})")
+            elif bool(row["fake"]) != bool(meta.get("fake")):
+                raise RuntimeError(f"{code} is {'fake' if meta.get('fake') else 'real'} in the ZIP but {'fake' if row['fake'] else 'real'} here: refusing to merge them")
+            if row["type"] != typ:
+                raise RuntimeError(f"{code} is a {typ} in the ZIP but a {row['type']} here")
+            code = row["code"]
+            loc = row["location"]
+            base = ".agents/tickets/" + ("closed/" if loc == "closed" else "")
+            ticket_md_changed = False
+            for d in data["docs"]:
+                name, revs = d["name"], sorted(d["revisions"], key=lambda r: r["rev"])
+                if not valid_name(name) or not revs:
+                    out.append(f"SKIPPED document {name!r}")
+                    continue
+                inc = [sha_bytes(r["body"].encode("utf-8")) for r in revs]
+                local = doc_row(conn, code, name)
+                if not local:
+                    first = revs[0]
+                    cur = conn.execute(
+                        "INSERT INTO docs(ticket, kind, rel_path, name, doc_date, title, body, size, mtime, sha256, source, rev, indexed_at) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,'db',0,?)",
+                        (code, classify(name), f"{base}{code}/{name}", name,
+                         (DATE_RE.match(Path(name).name).group(1) if DATE_RE.match(Path(name).name) else None),
+                         doc_title(first["body"], name), "", 0, time.time(), "", now))
+                    _add_revisions(conn, {"id": cur.lastrowid, "rev": 0}, revs, name)
+                    out.append(f"new {name} ({len(revs)} revision(s))")
+                    ticket_md_changed |= name == "ticket.md"
+                    continue
+                have = [r["sha256"] for r in _revision_rows(conn, local["id"])]
+                if inc[-1] == have[-1] or inc[-1] in have:
+                    continue  # identical, or the local copy is already ahead
+                if have[-1] in inc:  # the incoming history continues ours: append what we do not have
+                    k = len(inc) - 1 - inc[::-1].index(have[-1])
+                    _add_revisions(conn, local, revs[k + 1:], name)
+                    out.append(f"updated {name} (+{len(revs) - k - 1} revision(s))")
+                    ticket_md_changed |= name == "ticket.md"
+                    continue
+                if name == "commits.md":  # the commit index is knowledge of which commits are the ticket's: union, never a conflict
+                    text, n_added = merge_commit_index(local["body"], revs[-1]["body"])
+                    if n_added:
+                        _add_revisions(conn, local, [{"body": text, "created_at": now, "author": "import",
+                                                      "note": "commit index merged from an imported ZIP"}], name)
+                        out.append(f"merged {name} (+{n_added} commit(s) from the ZIP)")
+                    continue
+                # diverged: keep ours as the current text and store theirs next to it, so nothing is lost
+                if conn.execute("SELECT 1 FROM docs WHERE ticket=? AND name LIKE 'conflicts/%' AND sha256=?", (code, inc[-1])).fetchone():
+                    continue
+                cname = f"conflicts/{time.strftime('%Y%m%d-%H%M%S')}/{name}"
+                raw = revs[-1]["body"].encode("utf-8")
+                insert_db_doc(conn, code, cname, loc, raw, now, "import", f"imported version of {name} that diverged from the local one")
+                out.append(f"CONFLICT {name}: kept the local text; the imported one is stored as {cname}")
+            if ticket_md_changed and typ == "ticket":
+                f = parse_ticket_fields(doc_row(conn, code, "ticket.md")["body"])
+                conn.execute("UPDATE tickets SET title=?, status=?, points=?, estimate=?, link=? WHERE code=?",
+                             (f.get("title"), f.get("status"), f.get("points"), f.get("estimate"), f.get("link"), code))
+            if data.get("sync_state") and not conn.execute("SELECT 1 FROM sync_state WHERE ticket=?", (code,)).fetchone():
+                conn.execute("INSERT INTO sync_state(ticket, state, updated_at) VALUES (?,?,?)", (code, data["sync_state"], now))
+                out.append("sync state taken from the ZIP")
+            tdir = TICKETS / ("closed" if loc == "closed" else "") / code
+            for at in data["attachments"]:
+                name = at["name"]
+                zname = f"tickets/{code}/files/{name}" if f"tickets/{code}/files/{name}" in names else f"tickets/{meta['code']}/files/{name}"
+                if not safe_rel(name) or zname not in names:
+                    out.append(f"SKIPPED attachment {name!r}")
+                    continue
+                if zf.getinfo(zname).file_size > MAX_ZIP_FILE:
+                    out.append(f"SKIPPED attachment {name} (too large)")
+                    continue
+                raw = zf.read(zname)
+                sha = sha_bytes(raw)
+                if at.get("sha256") and at["sha256"] != sha:
+                    out.append(f"SKIPPED attachment {name} (checksum mismatch: the ZIP is damaged)")
+                    continue
+                ex = conn.execute("SELECT sha256 FROM attachments WHERE ticket=? AND name=?", (code, name)).fetchone()
+                final = name
+                if ex and ex["sha256"] != sha:  # same name, different file: keep both
+                    p_ = Path(name)
+                    final = p_.with_name(f"{p_.stem}.imported-{sha[:8]}{p_.suffix}").as_posix()
+                    if conn.execute("SELECT 1 FROM attachments WHERE ticket=? AND name=?", (code, final)).fetchone():
+                        continue
+                dest = tdir / final
+                if ex and ex["sha256"] == sha and dest.is_file():
+                    continue
+                if not dry:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(raw)
+                conn.execute("INSERT INTO attachments(ticket, name, store_path, sha256, size, added_at) VALUES (?,?,?,?,?,?) "
+                             "ON CONFLICT(ticket, name) DO UPDATE SET store_path=excluded.store_path, sha256=excluded.sha256, "
+                             "size=excluded.size, added_at=excluded.added_at",
+                             (code, final, f"{base}{code}/{final}", sha, len(raw), now))
+                out.append(f"{'updated' if ex and final == name else 'new'} attachment {final}")
+            refresh_counts(conn)
+            if dry:
+                raise _DryRun()
+    except _DryRun:
+        pass
+    return out
+
+
+def print_import_inventory(conn, zf, manifest, items, path):
+    """Read-only preview of a transfer ZIP as markdown: what it holds and what importing would change. Writes nothing."""
+    size = Path(path).stat().st_size
+    print(f"ZIP: {Path(path).name} ({size / 1e6:.1f} MB), created {manifest.get('created_at', '?')}, {len(items)} ticket(s)\n")
+    print("| Ticket | Title | Kind | Documents | Attachments | Here today | What the import does |")
+    print("|---|---|---|---|---|---|---|")
+    totals = Counter()
+    for t in items:
+        code = t["code"]
+        try:
+            data = json.loads(zf.read(f"tickets/{code}/ticket.json"))
+            lines = merge_ticket(conn, zf, data, True)
+        except Exception as exc:
+            print(f"| {code} | {t.get('title') or ''} | | | | | FAILED, would import nothing: {exc} |")
+            totals["failed"] += 1
+            continue
+        kinds = Counter(classify(d["name"]) for d in data["docs"])
+        revs = sum(len(d["revisions"]) for d in data["docs"])
+        docs = (", ".join(f"{n} {k}" for k, n in sorted(kinds.items())) or "none") if len(items) <= 5 else f"{sum(kinds.values())}"
+        atts = data["attachments"]
+        asz = sum(at.get("size") or 0 for at in atts)
+        att = f"{len(atts)} ({asz / 1e6:.1f} MB)" if atts else "none"
+        row = ticket_row(conn, code)
+        here = f"{row['location']}{', fake' if row['fake'] else ''}" if row else "not here"
+        c = Counter()
+        for ln in lines:
+            if ln.startswith("NEW ticket") or ln.startswith("NEW knowledge"):
+                c["new ticket" if ln.startswith("NEW ticket") else "new knowledge"] += 1
+            elif ln.startswith("new attachment") or ln.startswith("updated attachment"):
+                c["attachments"] += 1
+            elif ln.startswith("new "):
+                c["new docs"] += 1
+            elif ln.startswith("updated ") or ln.startswith("merged "):
+                c["updated docs"] += 1
+            elif ln.startswith("CONFLICT"):
+                c["CONFLICTS"] += 1
+            elif ln.startswith("SKIPPED"):
+                c["skipped"] += 1
+        totals.update(c)
+        eff = ", ".join(f"{n} {k}" for k, n in c.items()) or "already up to date"
+        kind = "knowledge" if data["ticket"].get("type") == "knowledge" else ("fake" if data["ticket"].get("fake") else "real")
+        print(f"| {code} | {(t.get('title') or '')[:60]} | {kind} | {docs} ({revs} revisions) | {att} | {here} | {eff} |")
+    print("\nTotals: " + (", ".join(f"{n} {k}" for k, n in totals.items()) or "nothing to change") + ". Nothing was written.")
+
+
+def cmd_import_zip(conn, a):
+    """MERGE a transfer ZIP into the DB. Never replaces anything: new tickets/documents are added, a document whose
+    history continues the local one gets the new revisions, a local copy that is already ahead is kept, and a diverged
+    one keeps the local text while the imported version is stored as `conflicts/<time>/<name>`. Same result whether the
+    ZIP holds one ticket or a hundred."""
+    try:
+        zf = zipfile.ZipFile(a.file)
+        manifest = json.loads(zf.read("manifest.json"))
+    except (OSError, KeyError, zipfile.BadZipFile, ValueError) as exc:
+        sys.exit(f"kdb: {a.file} is not a readable transfer ZIP ({exc})")
+    if manifest.get("format") != ZIP_FORMAT or manifest.get("version") != 1:
+        sys.exit("kdb: the ZIP is not an AIX ticket transfer (format/version not recognised)")
+    items = manifest["tickets"]
+    if a.list:
+        for t in items:
+            print(f"{t['code']:<11} {t.get('type', 'ticket'):<9} {t['location']:<6} docs={t['documents']} attachments={t['attachments']}  {t.get('title') or ''}")
+        return
+    want = {c.upper() for c in a.ticket} if a.ticket else None
+    items = [t for t in items if want is None or t["code"].upper() in want]
+    if not items:
+        sys.exit("kdb: none of the requested tickets is in the ZIP")
+    if a.inventory:
+        print_import_inventory(conn, zf, manifest, items, a.file)
+        return
+    if not a.dry_run:
+        try:
+            maybe_backup(conn, force=True)  # the merge is additive, but a restore point costs nothing
+        except RuntimeError as exc:
+            sys.exit(f"kdb: import NOT started: {exc}")
+    for t in items:
+        try:
+            data = json.loads(zf.read(f"tickets/{t['code']}/ticket.json"))
+            lines = merge_ticket(conn, zf, data, a.dry_run)
+        except Exception as exc:  # one ticket failing must not hide the others; its own changes were rolled back
+            print(f"{t['code']}: FAILED, nothing of it was imported: {exc}")
+            continue
+        print(f"{t['code']}: " + (f"{len(lines)} change(s)" if lines else "already up to date") + (" (dry run, nothing written)" if a.dry_run else ""))
+        for ln in lines:
+            print("  " + ln)
 
 
 # ------------------------------------------------------------------ health: doctor / restore
@@ -975,7 +1564,7 @@ def cmd_list(conn, a):
     q = "SELECT * FROM tickets" + (" WHERE " + " AND ".join(conds) if conds else "") + " ORDER BY type, location, code"
     rows = conn.execute(q, params).fetchall()
     for r in rows:
-        mig = " [db]" if r["migrated_at"] else ""
+        mig = (" [db]" if r["migrated_at"] else "") + (" [fake]" if r["fake"] else "")
         print(f"{r['code']:<10} {r['location']:<6} {(r['status'] or '-'):<18} pts={(r['points'] or '-'):<4} "
               f"docs={r['doc_count']:<4}{mig} {(r['title'] or '')[:80]}")
     print(f"-- {len(rows)} {a.type if a.type != 'all' else 'record'}(s), {sum(1 for r in rows if r['migrated_at'])} in the DB")
@@ -1149,24 +1738,16 @@ def cmd_browse(conn, a):
         sys.exit("kdb: no ticket bound to this session; open one with `aix <CODE>` or pass --ticket CODE")
     row = ticket_row(conn, code_arg)
     own = not a.ticket or (os.environ.get("AIX_TICKET") and a.ticket.lower() == os.environ["AIX_TICKET"].lower())
-    if (not row or not row["migrated_at"]) and own:
-        adopt(conn, code_arg)  # a ticket this session works on is moved to the DB the first time it is read
-        row = ticket_row(conn, code_arg)
-    if not row:
-        refresh(conn)
-        row = ticket_row(conn, code_arg)
     if not row:
         sys.exit(f"kdb: unknown ticket '{code_arg}'")
-    code, from_db = row["code"], bool(row["migrated_at"])
-    if not from_db:
-        refresh(conn)  # legacy ticket: make sure the read-only index is current
+    code, from_db = row["code"], True
     cfg = NOUNS[a.noun]
     entries = build_entries(conn, code, a.noun, from_db)
     hidden = 0
     if a.noun == "attachments" and not a.files:  # a file without context text is not needed any more
         hidden = sum(1 for e in entries if not e["ctx"])
         entries = [e for e in entries if e["ctx"]]
-    where = "stored in the DB" if from_db else "legacy files, read-only (not migrated)"
+    where = "stored in the DB"
     head = f"{cfg['label']} of {code} ({where})"
 
     if a.count:
@@ -1222,17 +1803,16 @@ def main():
         sys.stdout.reconfigure(encoding="utf-8")
     p = argparse.ArgumentParser(prog="kdb.py", description=__doc__.split("\n")[0])
     sub = p.add_subparsers(dest="cmd", required=True)
-    s = sub.add_parser("index"); s.add_argument("--full", action="store_true"); s.add_argument("--quiet", action="store_true")
     s = sub.add_parser("search"); s.add_argument("query")
     s.add_argument("--ticket"); s.add_argument("--not-ticket"); s.add_argument("--kind"); s.add_argument("--location", choices=["open", "closed"])
-    s.add_argument("--type", choices=["ticket", "release"], help="only records of this type (default: both)")
+    s.add_argument("--type", choices=["ticket", "release", "knowledge"], help="only records of this type (default: all)")
     s.add_argument("--any", action="store_true"); s.add_argument("--sub", action="store_true"); s.add_argument("--raw", action="store_true")
     s.add_argument("--limit", type=int, default=10); s.add_argument("--json", action="store_true"); s.add_argument("--no-refresh", action="store_true")
     s = sub.add_parser("show"); s.add_argument("target"); s.add_argument("--max-chars", type=int, default=12000); s.add_argument("--no-refresh", action="store_true")
-    s = sub.add_parser("list"); s.add_argument("--location", choices=["open", "closed"]); s.add_argument("--type", choices=["ticket", "release", "all"], default="ticket"); s.add_argument("--no-refresh", action="store_true")
+    s = sub.add_parser("list"); s.add_argument("--location", choices=["open", "closed"]); s.add_argument("--type", choices=["ticket", "release", "knowledge", "all"], default="ticket"); s.add_argument("--no-refresh", action="store_true")
     s = sub.add_parser("stats")
     for nm in ("ensure", "adopt"):
-        s = sub.add_parser(nm); s.add_argument("code"); s.add_argument("--type", choices=["ticket", "release"])
+        s = sub.add_parser(nm); s.add_argument("code")
     s = sub.add_parser("get"); s.add_argument("code"); s.add_argument("name"); s.add_argument("--rev", type=int)
     s = sub.add_parser("put"); s.add_argument("code"); s.add_argument("name")
     g = s.add_mutually_exclusive_group(required=True); g.add_argument("--file"); g.add_argument("--stdin", action="store_true")
@@ -1242,6 +1822,25 @@ def main():
     s = sub.add_parser("history"); s.add_argument("code"); s.add_argument("name")
     s = sub.add_parser("export"); s.add_argument("code"); s.add_argument("--to", required=True)
     s = sub.add_parser("close"); s.add_argument("code")
+    s = sub.add_parser("reopen"); s.add_argument("code")
+    s = sub.add_parser("export-zip"); s.add_argument("codes", nargs="*"); s.add_argument("--include-fake", action="store_true")
+    s.add_argument("--location", choices=["open", "closed"]); s.add_argument("--to")
+    s.add_argument("--include-knowledge", action="store_true"); s.add_argument("--knowledge-only", action="store_true")
+    s.add_argument("--no-raw", action="store_true")
+    s = sub.add_parser("knowledge-add"); s.add_argument("--title", required=True); s.add_argument("--kind", choices=KN_KINDS, required=True)
+    s.add_argument("--date"); s.add_argument("--origin"); s.add_argument("--file"); s.add_argument("--stdin", action="store_true")
+    s = sub.add_parser("extract-text"); s.add_argument("file")
+    s = sub.add_parser("mentions"); s.add_argument("code")
+    s = sub.add_parser("catalog"); s.add_argument("--location", choices=["open", "closed", "all"], default="all")
+    s = sub.add_parser("knowledge-index"); s.add_argument("--since", type=int, help="only the last N days"); s.add_argument("--limit", type=int, default=40)
+    s = sub.add_parser("knowledge-link"); s.add_argument("kn"); s.add_argument("code"); s.add_argument("--evidence", required=True)
+    s = sub.add_parser("delete"); s.add_argument("code"); s.add_argument("--yes", action="store_true")
+    s = sub.add_parser("state"); s.add_argument("code")
+    s = sub.add_parser("fake-check"); s.add_argument("code")
+    s = sub.add_parser("create"); s.add_argument("code"); s.add_argument("--fake", action="store_true")
+    s.add_argument("--type", choices=["ticket", "release"]); s.add_argument("--file")
+    s = sub.add_parser("import-zip"); s.add_argument("file"); s.add_argument("--ticket", nargs="+")
+    s.add_argument("--dry-run", action="store_true"); s.add_argument("--list", action="store_true"); s.add_argument("--inventory", action="store_true")
     s = sub.add_parser("sync-run"); s.add_argument("code"); s.add_argument("args", nargs=argparse.REMAINDER)
     s = sub.add_parser("rev"); s.add_argument("code"); s.add_argument("name")
     s = sub.add_parser("doctor"); s.add_argument("--quick", action="store_true"); s.add_argument("--rebuild-index", action="store_true")
@@ -1263,24 +1862,21 @@ def main():
         raise
     if a.cmd == "restore":
         return cmd_restore(None, a)
-    if a.cmd == "index":
-        st = refresh(conn, full=a.full)
-        if not a.quiet:
-            print("index: " + ", ".join(f"{k}={v}" for k, v in sorted(st.items())) or "nothing to do")
-        return
-    if a.cmd in ("search", "show", "list") and (first_run or not a.no_refresh):
-        st = refresh(conn)
-        if first_run:
-            print("kdb: first run, index built (" + ", ".join(f"{k}={v}" for k, v in sorted(st.items())) + ")", file=sys.stderr)
     handlers = {"search": cmd_search, "show": cmd_show, "list": cmd_list, "stats": cmd_stats, "ensure": cmd_ensure,
                 "adopt": cmd_ensure, "get": cmd_get, "put": cmd_put, "ls": cmd_ls, "history": cmd_history,
                 "export": cmd_export, "sync-run": cmd_sync_run, "backup": cmd_backup, "browse": cmd_browse, "rev": cmd_rev,
-                "doctor": cmd_doctor, "restore": cmd_restore, "close": cmd_close}
+                "doctor": cmd_doctor, "restore": cmd_restore, "close": cmd_close,
+                "reopen": cmd_reopen, "state": cmd_state, "fake-check": cmd_fake_check, "create": cmd_create, "export-zip": cmd_export_zip, "knowledge-add": cmd_knowledge_add, "extract-text": cmd_extract_text, "mentions": cmd_mentions, "catalog": cmd_catalog, "knowledge-index": cmd_knowledge_index, "knowledge-link": cmd_knowledge_link, "delete": cmd_delete, "import-zip": cmd_import_zip}
     try:
         handlers[a.cmd](conn, a)
     except sqlite3.DatabaseError as exc:
         if any(x in str(exc).lower() for x in damaged):
             sys.exit(f"kdb: the database is damaged ({exc}). Do NOT write to it; run `doctor`, then restore the latest backup (`restore`).")
+        raise
+    except RuntimeError as exc:
+        if "integrity check" in str(exc):
+            sys.stderr.write(f"kdb: the database is damaged ({exc}). Nothing was written; run `doctor`, then restore the latest backup (`restore`).\n")
+            sys.exit(7)
         raise
 
 

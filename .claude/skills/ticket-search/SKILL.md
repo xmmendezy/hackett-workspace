@@ -13,9 +13,8 @@ Read-only: never edit files, never write to ClickUp, never run heavy commands. C
 
 ## 1. Search the index
 
-`kdb.py` is a local SQLite/FTS5 index of every ticket markdown file (tickets, plans, comments,
-commit notes, PR descriptions, docs, reviews, image context, release notes). It refreshes itself on
-each call (milliseconds) and masks secret-looking strings.
+`kdb.py` searches the local SQLite/FTS5 knowledge DB, where every ticket document lives (tickets, plans, comments,
+commit notes, PR descriptions, docs, reviews, image context, release notes). It masks secret-looking strings.
 
 ```bash
 python3 .agents/scripts/kdb.py search "<words>" --not-ticket <CURRENT> --limit 10
@@ -28,6 +27,8 @@ python3 .agents/scripts/kdb.py search "<words>" --not-ticket <CURRENT> --limit 1
 - Exclude the current ticket (`--not-ticket`) when looking for what OTHER tickets did.
 - Try 2–3 phrasings (the feature name, the file/symbol, the error message) before concluding that
   nothing exists. Read the promising hits: `python3 .agents/scripts/kdb.py show <path-suffix>`.
+- General knowledge (call transcripts, PDFs, notes added with `/knowledge-add`) is in the same index as `KN-…` records:
+  they appear in normal hits; `--type knowledge` limits to them. to find what they say about a ticket use the `--ticket` procedure of `knowledge-view` (you judge by meaning).
 - `kdb.py list [--location closed]` lists tickets with status / points / document counts;
   `kdb.py stats` shows what is indexed.
 
@@ -51,6 +52,6 @@ code (`fix(AIBL-123): …`); the branch is `<type>/<CODE>`.
 
 In the user's language, with evidence: ticket code, document path (and date), commit SHA, and the decision or
 reason as written there. Separate what the records SAY from what you INFER. Be explicit about limits:
-the index only covers tickets whose markdown is in this workspace, decisions that were never written
+the search only covers tickets that are in this workspace's DB, decisions that were never written
 down are invisible, and a missing hit is not proof that nothing was done. If a prior decision
 conflicts with what the user wants to do now, point it out before suggesting a rewrite.

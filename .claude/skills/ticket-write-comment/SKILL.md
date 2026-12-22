@@ -71,6 +71,10 @@ guard included); ask nothing else, store nothing, post nothing. Stop there.
 
 ---
 
+> **FAKE ticket guard.** If `python3 .agents/scripts/kdb.py state <CODE>` prints `fake`: the comment can still be written and
+> saved locally (§1–§7), but §8 never publishes: no `sync-run … comment`, no `clickup-cli`; the form offers only "Modify" / "Done".
+> A caller that chains this skill only to publish (deploy-*) skips it entirely.
+
 ## 1. Determine the ticket (session first — do NOT touch any comment history yet)
 
 > **RELEASE MODE**: when followed from `deploy-prod`, **SKIP this step entirely** — there is no ticket. Go straight to

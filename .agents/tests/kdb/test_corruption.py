@@ -17,15 +17,15 @@ def kdb(*a, input=None):
 def check(name, cond, extra=""):
     global bad
     bad += not cond
-    print(("OK   " if cond else "FAIL ") + name + (f"  [{str(extra)[:300]}]" if not cond and extra else ""))
+    print(("OK   " if cond else "FAIL ") + name + (f"  [{str(extra)[-600:]}]" if not cond and extra else ""))
 
 
 for t in ("AIBL-1", "AIBL-2"):
-    d = ROOT / ".agents/tickets" / t; (d / "comments").mkdir(parents=True)
-    (d / "ticket.md").write_text(f"# Ticket: {t}\n\n## Summary\n\nthing {t}\n")
+    seed = ROOT / f"seed-{t}.md"; seed.parent.mkdir(parents=True, exist_ok=True)
+    seed.write_text(f"# Ticket: {t}\n\n## Summary\n\nthing {t}\n")
+    kdb("create", t, "--file", str(seed))
     for j in range(150):
-        (d / "comments" / f"2026-01-{j % 28 + 1:02}-{j}.md").write_text(("word%d " % j) * 800)
-    kdb("ensure", t)
+        kdb("put", t, f"comments/2026-01-{j % 28 + 1:02}-{j}.md", "--stdin", input=("word%d " % j) * 800)
 kdb("put", "AIBL-1", "plan.md", "--stdin", input="the important plan\n")
 rc, o = kdb("backup"); check("manual backup", rc == 0 and "backup:" in o, o)
 rc, o = kdb("doctor"); check("healthy DB: doctor ok", rc == 0 and "DOCTOR: ok" in o, o)
@@ -38,7 +38,7 @@ with open(DB, "r+b") as fh:
 rc, o = kdb("doctor"); check("doctor detects the damage (exit != 0, no traceback)", rc != 0 and "Traceback" not in o and ("damaged" in o or "PROBLEM" in o), o)
 nb0 = len(list((ROOT / "bk").glob("aix-kdb-*.tar.gz")))
 rc, o = kdb("backup"); check("backup REFUSES to copy a damaged DB (no new copy, good ones kept, clear message)", rc != 0 and "Traceback" not in o and ("refused" in o or "damaged" in o) and len(list((ROOT / "bk").glob("aix-kdb-*.tar.gz"))) == nb0, o)
-rc, o = kdb("ensure", "AIBL-9"); check("adoption refuses to start on a damaged DB", rc in (2, 7), o)
+rc, o = kdb("create", "AIBL-9"); check("create refuses to start on a damaged DB", rc in (2, 7), o)
 rc, o = kdb("restore"); check("restore from the latest backup", rc == 0 and "restored" in o and "damaged-" in o, o)
 check("the damaged file was kept, not deleted", bool(list(DB.parent.glob("knowledge.db.damaged-*"))))
 rc, o = kdb("doctor"); check("doctor ok after the restore", rc == 0, o)

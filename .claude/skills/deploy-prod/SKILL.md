@@ -124,17 +124,12 @@ A release pushes an immutable tag: NEVER skip this confirmation.
 First the record (once per release; skip if `python3 .agents/scripts/kdb.py rev REL-<YYYYMMDD> ticket.md` is ≥ 1):
 
 ```bash
-mkdir -p .agents/tickets/REL-<YYYYMMDD>
-```
-
-Write `.agents/tickets/REL-<YYYYMMDD>/ticket.md` as: `# Release <YYYY-MM-DD>`, then `## Fields` with `- **Code:**
-REL-<YYYYMMDD>` and `- **Status:** release`, `## Summary` (`Release dev → production <YYYY-MM-DD>`) and an empty
-`## Work log`. Then, one command per Bash call:
-
-```bash
-python3 .agents/scripts/kdb.py ensure REL-<YYYYMMDD> --type release
+python3 .agents/scripts/kdb.py create REL-<YYYYMMDD> --type release
 python3 .agents/scripts/kdb.py close REL-<YYYYMMDD>
 ```
+
+(`create` writes the release record — `# Release <YYYY-MM-DD>`, Code, Status `release`, Summary, empty `## Work log` —
+straight into the DB; run the two commands one per Bash call.)
 
 The main repos are NEVER switched — the release lives in its own worktree:
 

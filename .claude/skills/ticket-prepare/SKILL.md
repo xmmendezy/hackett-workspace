@@ -35,6 +35,10 @@ full / preliminary); ask nothing beyond §1, store nothing, push nothing, no com
 
 ---
 
+> **FAKE ticket guard.** If `python3 .agents/scripts/kdb.py state <CODE>` prints `fake`: sprint points and the estimated time
+> make no sense without ClickUp. STOP — do not estimate, do not run §5.5/§6 (no `sync-run`, no `clickup-cli`) and skip the
+> kickoff comment of §7. Tell the user, in their language; do nothing else.
+
 ## 1. Determine inputs (session memory first; the form is the fallback)
 
 **Round 1 — ticket (session memory first)**:

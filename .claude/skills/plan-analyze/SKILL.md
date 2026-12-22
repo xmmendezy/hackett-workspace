@@ -58,6 +58,10 @@ Read `ticket.md` (and the code it mentions) and answer HONESTLY:
 If ANY answer is NO → output **`No`** + a short, concrete reason and STOP. Do NOT create/overwrite
 `plan.md` (no plan, no status change). If ALL are YES, continue.
 
+Before planning, follow the `--ticket` procedure of `.claude/skills/knowledge-view/SKILL.md` for this ticket (Read it and run it
+inline): what calls, documents and notes already said about this work — found by meaning, not by the ticket code — (decisions,
+expectations, blockers, owners) is input for §4–§5; cite it in the plan when it changes the approach.
+
 ## 3. Mark the ticket as investigating (no question — running the skill authorizes it)
 
 Skipped in `plan-only`. Once the viability gate passes, set the status directly (typing `/plan-analyze` IS the

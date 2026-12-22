@@ -62,6 +62,9 @@ Rules that always apply:
 
 ---
 
+> **FAKE ticket guard.** If `python3 .agents/scripts/kdb.py state <CODE>` prints `fake`: do everything EXCEPT the ClickUp parts —
+> skip §5 (the comment chain and its `clickup-cli` verification) and §6 (the status). Say so in the report (§7).
+
 ## 1. Determine the ticket (session memory first)
 
 - Use the ticket printed above and state `Adopted ticket: <CODE>` — do NOT ask. If empty, use `Adopted ticket:` from

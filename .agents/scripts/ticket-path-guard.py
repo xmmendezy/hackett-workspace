@@ -76,14 +76,14 @@ def main():
              f"worktree `.agents/tickets/{code}/code/{parts[0]}/`; never edit the main checkout "
              f"`{parts[0]}/`.")
         return
-    # A ticket already stored in the DB: its markdown files are frozen copies. Editing them would be
-    # silently ignored, so refuse and point at the DB (code worktrees `code/` are not affected).
+    # Ticket documents live ONLY in the knowledge DB: a markdown file in a ticket folder (outside the `code/`
+    # worktrees) would be ignored, so refuse and point at the DB.
     if len(parts) >= 4 and parts[0] == ".agents" and parts[1] == "tickets" and path.suffix == ".md":
         base = ROOT / ".agents" / "tickets" / (parts[2] if parts[2] != "closed" else "closed/" + parts[3])
         rest = parts[3:] if parts[2] != "closed" else parts[4:]
-        if rest and rest[0] != "code" and (base / "MIGRATED_TO_DB.txt").exists():
-            deny(f"ticket-path-guard: `{'/'.join(rest)}` of {base.name} lives in the knowledge DB now; this file is a frozen "
-                 "copy and edits to it are ignored. Write it with `python3 .agents/scripts/kdb.py put "
+        if rest and rest[0] != "code":
+            deny(f"ticket-path-guard: `{'/'.join(rest)}` of {base.name} lives in the knowledge DB; files there are "
+                 "ignored. Write it with `python3 .agents/scripts/kdb.py put "
                  f"{base.name} {'/'.join(rest)} --file <temp file> --base-rev <N>` (read the current text with `get`).")
             return
     if len(parts) >= 3 and parts[0] == ".agents" and parts[1] == "tickets" and parts[2] != code:

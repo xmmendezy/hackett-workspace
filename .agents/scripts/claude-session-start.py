@@ -103,12 +103,25 @@ def main():
             m = re.match(r"(READY|ADOPTED) (\S+) \(documents=(\d+), attachments=(\d+)", out)
             status, real, docs, atts = (m.groups() if m else ("READY", code, "?", "?"))
             fresh = status == "ADOPTED"
-            banner = (f"Ticket {real} adopted ({origin}, {source}) — " +
+            _rc, st_out = kdb("state", real)
+            is_closed = "closed" in st_out.split()
+            is_fake = "fake" in st_out.split()
+            banner = (f"Ticket {real} adopted ({origin}, {source}){' — CLOSED' if is_closed else ''}{' — FAKE (local only)' if is_fake else ''} — " +
                       (f"moved to the DB just now ({docs} documents verified)" if fresh else f"content in the DB ({docs} documents)"))
-            tdir = TICKETS / real
+            tdir = TICKETS / ("closed" if is_closed else "") / real
             repos = sorted(p.name for p in (tdir / "code").iterdir() if p.is_dir()) if (tdir / "code").is_dir() else []
+            closed_note = (
+                f"TICKET STATE: {real} is CLOSED (archived: its worktrees were removed, its branches were kept; its content is intact in the DB). "
+                f"It is NOT a new ticket: NEVER offer to create it. If the user wants to work on it, offer to RECOVER it with `/ticket-create` "
+                f"(it reopens the closed ticket).\n" if is_closed else "")
+            if is_fake:
+                closed_note += (
+                    f"FAKE TICKET: {real} is a local-only ticket (no ClickUp task exists, none must ever be created or touched). "
+                    f"NEVER read or write ClickUp for it — no `sync-run`, no `clickup-cli`, no `ticket-sync.py`, no comment publishing, no "
+                    f"status changes, even if the user asks (explain that it is fake). Skills skip those steps. It has no sprint points "
+                    f"or estimate. Everything else (plans, worktrees, commits, PRs, deploys) works as usual.\n")
             ctx = (
-                f"Adopted ticket: {real} (bound via {origin}; session event: {source}). This session works ONLY on {real}; "
+                f"{closed_note}Adopted ticket: {real} (bound via {origin}; session event: {source}). This session works ONLY on {real}; "
                 f"never touch another ticket's folder or the main repo checkouts.\n"
                 f"STORAGE: the ticket's content (ticket.md, plan.md, plans, comments, commits, docs, pr, reviews) lives in the knowledge DB"
                 f"{' — it was moved there just now and verified' if fresh else ''}. The markdown files in .agents/tickets/{real}/ are FROZEN "

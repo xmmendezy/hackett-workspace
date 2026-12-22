@@ -17,6 +17,12 @@
 # ── Local knowledge DB (kdb.py; per machine) ───────────────────────────────────
 /.agents/db/
 
+# ── DB backups (kdb.py backup; contain ticket content) ─────────────────────────
+/.agents/backups/
+
+# ── Ticket transfer ZIPs (db-export; contain ticket content) ───────────────────
+/.agents/transfer/
+
 # ── Per-user IOP state (regenerated from the IOP MCP) ──────────────────────────
 /.agents/iop/env.json
 /.agents/iop/code/

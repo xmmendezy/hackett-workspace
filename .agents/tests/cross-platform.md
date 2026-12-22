@@ -50,7 +50,7 @@ given instead of a full run.
       `.agents/tickets/<CODE>/code/<repo>/`. **[creds]** for the ClickUp pull; without it check the record and worktree only.
 - [ ] `/ticket-view`, `/ticket-comments --list` and `/ticket-search <word>` answer from the DB.
 - [ ] Run the DB tests: ask the agent to run the scripts in `.agents/tests/kdb/` one at a time (they are heavy:
-      through `safe-run.py`). Expect `test_store`, `test_index`, `test_hooks`, `test_corruption` and `test_stress` to pass.
+      through `safe-run.py`). Expect `test_store`, `test_transfer`, `test_hooks`, `test_corruption` and `test_stress` to pass.
       `test_launcher.py` and the heavy-guard tests were only run on Linux: note which ones fail on macOS and Windows.
 
 ## 5. Heavy-command guard

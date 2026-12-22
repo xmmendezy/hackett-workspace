@@ -80,7 +80,7 @@ For each approved ticket, run the matching skill with its code:
 | Action | Skill | What it does |
 |---|---|---|
 | `create-ticket <CODE>` | `ticket-create` (`.claude/skills/ticket-create/SKILL.md`) | create the ticket (pulls from ClickUp) |
-| `sync-ticket <CODE>` | the **pull** of `ticket-sync` (`.claude/skills/ticket-sync/SKILL.md` §4–§6) | `python3 .agents/scripts/kdb.py ensure <CODE>` then `python3 .agents/scripts/kdb.py sync-run <CODE> pull`; new images → `ticket-analyze-image new-only …` |
+| `sync-ticket <CODE>` | the **pull** of `ticket-sync` (`.claude/skills/ticket-sync/SKILL.md` §4–§6) | (a code whose `kdb.py state` is `fake` is never synced) `python3 .agents/scripts/kdb.py ensure <CODE>` then `python3 .agents/scripts/kdb.py sync-run <CODE> pull`; new images → `ticket-analyze-image new-only …` |
 | `close-ticket <CODE>` | `ticket-close` (`.claude/skills/ticket-close/SKILL.md`) | close/archive the ticket |
 
 - Run them **one at a time** (they touch the same ticket folders; do not parallelize).
